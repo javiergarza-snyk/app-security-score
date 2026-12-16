@@ -24,6 +24,8 @@
 // Usage:
 //   SNYK_TOKEN=xxxx node cli.mjs <repo-url|local-path> [<repo-url|local-path> ...]
 //   SNYK_TOKEN=xxxx node cli.mjs --rebuild <repo-url>   # force image rebuild
+//   SNYK_TOKEN=xxxx node cli.mjs --force <repo-url>     # ignore the scan cache
+// Repos already scanned at the same commit are skipped (reports/scan-cache.json).
 //   SNYK_TOKEN=xxxx node cli.mjs --file repos.txt       # one target per line; also
 //                                                       # writes reports/scores-<time>.csv
 
@@ -36,12 +38,15 @@ import { fileURLToPath } from "node:url";
 import { SKIP_DIRS } from "./docker/lib.mjs";
 import {
   parseTargetsFile, resultNotes, displayCounts, toCsv, summarizeCloneError,
-  normalizeGithubUrl, summaryLine, pickConcurrency, isRepoMissingError,
+  normalizeGithubUrl, shortName, summaryLine, pickConcurrency, isRepoMissingError,
 } from "./report.mjs";
+import { loadCache, saveCache, remember, lookup, isCacheable, makeEntry, cachedNote } from "./cache.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const REPORTS_DIR = path.join(HERE, "reports");
 const IMAGE = "app-security-score:latest";
+const CACHE_FILE = path.join(REPORTS_DIR, "scan-cache.json");
+const TOOL_VERSION = JSON.parse(readFileSync(path.join(HERE, "package.json"), "utf8")).version;
 
 const DOCKER_HARDENING = [
   "--rm",
@@ -314,6 +319,8 @@ export function precheckRepo(cloneUrl, timeoutMs = 20_000) {
     timeoutMs,
   }).then((r) => ({
     exists: !(r.status !== 0 && !r.error && isRepoMissingError(r.stderr)),
+    // `ls-remote ... HEAD` prints "<sha>\tHEAD"; the sha identifies the repo state.
+    sha: r.status === 0 ? /^([0-9a-f]{40,64})\s+HEAD\s*$/m.exec(r.stdout)?.[1] : undefined,
   }));
 }
 
@@ -325,9 +332,10 @@ function dockerMemBytes() {
 async function main() {
   const argv = process.argv.slice(2);
   const rebuild = argv.includes("--rebuild");
+  const force = argv.includes("--force");
   let parsed;
   try {
-    parsed = extractFileFlag(argv.filter((a) => a !== "--rebuild"));
+    parsed = extractFileFlag(argv.filter((a) => a !== "--rebuild" && a !== "--force"));
   } catch (err) {
     fail(err.message);
   }
@@ -348,7 +356,7 @@ async function main() {
     fail(
       batch
         ? `no repos found in ${parsed.files.join(", ")} (one URL or path per line; # for comments)`
-        : "usage: node cli.mjs [--rebuild] [--file <file>] <repo-url|local-path> [<repo-url|local-path> ...]"
+        : "usage: node cli.mjs [--rebuild] [--force] [--file <file>] <repo-url|local-path> [<repo-url|local-path> ...]"
     );
   }
 
@@ -362,6 +370,11 @@ async function main() {
   if (csvPath) mkdirSync(REPORTS_DIR, { recursive: true });
   const writeCsv = () => csvPath && writeFileSync(csvPath, toCsv(results.filter(Boolean)));
 
+  mkdirSync(REPORTS_DIR, { recursive: true });
+  const cache = loadCache(CACHE_FILE);
+  const maxAgeDays = Number(process.env.SCORE_CACHE_MAX_AGE_DAYS) || undefined;
+  const byIndex = new Map();
+
   let done = 0;
   const finish = (i, result, logLines = []) => {
     results[i] = result;
@@ -374,6 +387,15 @@ async function main() {
     }
     persistReport(result);
     writeCsv();
+    const p = byIndex.get(i);
+    if (p?.sha && !p.cached && isCacheable(result)) {
+      remember(cache, p.cloneUrl, makeEntry(result, p.sha, TOOL_VERSION));
+      try {
+        saveCache(CACHE_FILE, cache);
+      } catch {
+        // cache is an optimization; never fail a scan because it can't be saved
+      }
+    }
   };
 
   // Phase 1 — availability pre-check, all remote targets at once, before any
@@ -385,16 +407,34 @@ async function main() {
     return { t, i, cloneUrl: norm?.cloneUrl ?? t, notes: norm?.note ? [norm.note] : [] };
   });
   const toCheck = plan.filter((p) => !p.local && /^https?:\/\//i.test(p.cloneUrl));
-  const missing = new Set();
+  for (const p of plan) byIndex.set(p.i, p);
+  const settled = new Set();
+  let unavailable = 0;
   await forEachWithConcurrency(toCheck, 16, async (p) => {
-    const { exists } = await precheckRepo(p.cloneUrl);
+    const { exists, sha } = await precheckRepo(p.cloneUrl);
     if (!exists) {
-      missing.add(p.i);
+      settled.add(p.i);
+      unavailable++;
       finish(p.i, { repoUrl: p.t, error: "Cannot access repository (not found or private)", score: null });
+      return;
+    }
+    p.sha = sha;
+    // Unchanged since an earlier scan: reuse that result, no sandbox needed.
+    const hit = force ? null : lookup(cache, p.cloneUrl, sha, { maxAgeDays });
+    if (hit) {
+      p.cached = true;
+      settled.add(p.i);
+      const base = { ...hit.result, repoUrl: p.t };
+      finish(
+        p.i,
+        base.error
+          ? { ...base, error: `${base.error} [${cachedNote(hit)}]` } // earlier failure, repo unchanged: don't retry
+          : { ...base, notes: [...p.notes, cachedNote(hit)] }
+      );
     }
   });
 
-  const queue = plan.filter((p) => !missing.has(p.i));
+  const queue = plan.filter((p) => !settled.has(p.i));
   if (queue.length > 0) {
     ensureImage(rebuild);
     const concurrency = pickConcurrency({
@@ -405,21 +445,45 @@ async function main() {
     });
     if (batch) console.error(`[batch] ${queue.length} to scan, ${concurrency} at a time`);
 
+    // Quiet mode prints a line only when a repo finishes, so a long scan would
+    // look like a hang. Show what is still running every 30s.
+    const inFlight = new Map();
+    const heartbeat = batch
+      ? setInterval(() => {
+          const now = Date.now();
+          const list = [...inFlight].map(([name, t0]) => `${name} (${Math.round((now - t0) / 1000)}s)`);
+          if (list.length) console.error(`[running] ${list.length} in progress: ${list.join(", ")}`);
+        }, 30_000)
+      : null;
+
     // Phase 2 — scan the rest with a bounded worker pool.
     await forEachWithConcurrency(queue, concurrency, async (p) => {
       const lines = [];
       let result;
+      inFlight.set(shortName(p.t), Date.now());
       try {
         result = await scoreRepo(p.t, token, (msg) => lines.push(msg), { cloneUrl: p.cloneUrl, notes: p.notes });
       } catch (err) {
         // One bad repo must not abort the rest of a 40-repo batch.
         result = { repoUrl: p.t, error: `unexpected error: ${err?.message ?? err}`, score: null };
+      } finally {
+        inFlight.delete(shortName(p.t));
       }
       finish(p.i, result, lines);
     });
+    if (heartbeat) clearInterval(heartbeat);
   }
 
-  if (csvPath) console.log(`\nCSV written to ${csvPath}`);
+  if (batch || targets.length > 1) {
+    const cachedCount = plan.filter((p) => p.cached).length;
+    const failed = results.filter((r) => r?.error).length;
+    const noSha = plan.filter((p) => !p.local && !p.cached && !p.sha && !results[p.i]?.error).length;
+    console.log(
+      `\nDone: ${targets.length} repos — ${targets.length - cachedCount - unavailable} scanned, ${cachedCount} from cache, ${failed} errors` +
+        (noSha ? ` (${noSha} could not be cached: commit lookup unavailable)` : "")
+    );
+  }
+  if (csvPath) console.log(`CSV written to ${csvPath}`);
 }
 
 function timestamp() {

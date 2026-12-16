@@ -135,6 +135,18 @@ folded into H). `notes` holds anything that went wrong for that repo — e.g.
 `Cannot access repository (not found or private)`, a scan that didn't run, or
 install warnings; counts and score are blank when the repo couldn't be scanned.
 
+### Skipping repos that haven't changed
+
+Every scan outcome is remembered in `reports/scan-cache.json`, keyed by repo
+and its latest commit. A repo that hasn't changed since it was last scanned is
+**not scanned again** — including when that scan failed — and the earlier
+result is shown with a `cached result from <date> ...` note, without cloning
+or starting Docker. It is rescanned as soon as it has a new commit. Pass
+`--force` to rescan everything (e.g. after upgrading this tool, or to pick up
+newly published vulnerabilities). The one thing never cached is a failure
+caused by your setup rather than the repo (an invalid/expired `SNYK_TOKEN`, an
+internal error), so a bad token doesn't mark every repo as failed.
+
 Override the concurrency limit with `SCORE_CONCURRENCY` (e.g. lower it on a
 resource-constrained machine, or raise it if you have headroom):
 

@@ -3,6 +3,25 @@
 All notable changes to this project are documented in this file.
 Versioning follows `major.minor` (semver-style, patch omitted for this project's size).
 
+## [1.10.0] - Unreleased
+
+### Added
+- Scan cache (`reports/scan-cache.json`): a repo already scanned is not scanned
+  again until it changes. Entries are keyed by clone URL and the repo's HEAD
+  commit (from the availability pre-check's `git ls-remote`), so a cache hit
+  needs no clone and no Docker. Failures are cached too (scan errors,
+  unanalysable repos, clone failures, timeouts) and not retried while the commit
+  is unchanged; the row says `cached result from <date> (commit <sha>
+  unchanged; --force to rescan)`. Not cached: failures caused by our setup
+  rather than the repo (bad/expired Snyk token, internal exceptions), which would
+  otherwise poison the whole list. Entries don't expire (optional
+  `SCORE_CACHE_MAX_AGE_DAYS`) and aren't invalidated by tool upgrades; `--force`
+  rescans everything. Repo URLs are matched case-insensitively (and ignoring
+  `.git` / trailing `/`); older entries saved under a mixed-case URL are picked
+  up automatically. Batch runs print a `[running] …` line every 30s listing the
+  repos still being scanned, so a long scan doesn't look stuck, and end with a `Done: N repos — X scanned, Y from
+  cache, Z errors` summary.
+
 ## [1.9.0] - Unreleased
 
 ### Changed
