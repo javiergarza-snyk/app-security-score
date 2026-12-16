@@ -3,6 +3,14 @@
 All notable changes to this project are documented in this file.
 Versioning follows `major.minor` (semver-style, patch omitted for this project's size).
 
+## [1.7.0] - Unreleased
+
+### Changed
+- Sandbox image base switched from `node:22-alpine` (musl) to
+  `node:22-bookworm-slim` (glibc). Packages that only publish manylinux wheels
+  (e.g. `lancedb`) could not be installed in the old image, so their projects
+  were left partly unresolved before Snyk ran. Rebuild with `--rebuild`.
+
 ## [1.6.0] - Unreleased
 
 ### Fixed
