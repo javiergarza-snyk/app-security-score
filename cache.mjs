@@ -6,17 +6,30 @@
 import { existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 
 export function cacheKey(cloneUrl) {
-  return cloneUrl.trim().replace(/\.git$/i, "").replace(/\/+$/, "").toLowerCase();
+  return cloneUrl.trim().replace(/\/+$/, "").replace(/\.git$/i, "").toLowerCase();
 }
 
 export function loadCache(file) {
   try {
     if (!existsSync(file)) return {};
     const data = JSON.parse(readFileSync(file, "utf8"));
-    return data && typeof data === "object" && !Array.isArray(data) ? data : {};
+    if (!data || typeof data !== "object" || Array.isArray(data)) return {};
+    // Re-key through cacheKey so entries written under a differently-cased URL
+    // (older versions stored the raw URL) are still found. Newest entry wins.
+    const out = {};
+    for (const [k, v] of Object.entries(data)) {
+      const key = cacheKey(k);
+      if (!out[key] || Date.parse(v?.scannedAt) >= Date.parse(out[key].scannedAt)) out[key] = v;
+    }
+    return out;
   } catch {
     return {}; // corrupt cache is just a cold cache
   }
+}
+
+// Store an entry under the same key lookup() uses — always go through this.
+export function remember(cache, cloneUrl, entry) {
+  cache[cacheKey(cloneUrl)] = entry;
 }
 
 export function saveCache(file, cache) {

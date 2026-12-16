@@ -16,7 +16,10 @@ Versioning follows `major.minor` (semver-style, patch omitted for this project's
   rather than the repo (bad/expired Snyk token, internal exceptions), which would
   otherwise poison the whole list. Entries don't expire (optional
   `SCORE_CACHE_MAX_AGE_DAYS`) and aren't invalidated by tool upgrades; `--force`
-  rescans everything. Batch runs end with a `Done: N repos — X scanned, Y from
+  rescans everything. Repo URLs are matched case-insensitively (and ignoring
+  `.git` / trailing `/`); older entries saved under a mixed-case URL are picked
+  up automatically. Batch runs print a `[running] …` line every 30s listing the
+  repos still being scanned, so a long scan doesn't look stuck, and end with a `Done: N repos — X scanned, Y from
   cache, Z errors` summary.
 
 ## [1.9.0] - Unreleased

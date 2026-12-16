@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { mkdtempSync, writeFileSync, existsSync, readdirSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { cacheKey, loadCache, saveCache, isCacheable, isSetupFailure, makeEntry, lookup, cachedNote } from "../cache.mjs";
+import { cacheKey, loadCache, saveCache, isCacheable, isSetupFailure, remember, makeEntry, lookup, cachedNote } from "../cache.mjs";
 import { precheckRepo } from "../cli.mjs";
 
 const SHA = "a".repeat(40);
@@ -60,4 +60,26 @@ test("precheckRepo: still fails open (no sha) when the host is unreachable", asy
   const r = await precheckRepo("https://127.0.0.1:1/owner/repo", 10_000);
   assert.equal(r.exists, true);
   assert.equal(r.sha, undefined);
+});
+
+// Regression: entries were stored under the raw URL but looked up lowercased, so any
+// repo with an uppercase letter (e.g. CherishtheK/DemoDirector) never hit the cache.
+test("remember/lookup: mixed-case URLs, .git and trailing slash all hit the same entry", () => {
+  const cache = {};
+  remember(cache, "https://github.com/CherishtheK/DemoDirector", makeEntry(good, SHA, "1"));
+  for (const u of ["https://github.com/CherishtheK/DemoDirector", "https://github.com/cherishthek/demodirector", "https://github.com/CherishtheK/DemoDirector.git/"]) {
+    assert.ok(lookup(cache, u, SHA), u);
+  }
+});
+
+test("loadCache: re-keys entries saved under a mixed-case URL by an older version (newest wins)", () => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "cache-"));
+  const file = path.join(dir, "scan-cache.json");
+  const older = makeEntry(good, SHA, "1", Date.parse("2026-01-01"));
+  const newer = makeEntry(good, "c".repeat(40), "1", Date.parse("2026-02-01"));
+  writeFileSync(file, JSON.stringify({ "https://github.com/CherishtheK/DemoDirector": older, "https://github.com/cherishthek/demodirector": newer }));
+  const cache = loadCache(file);
+  assert.deepEqual(Object.keys(cache), ["https://github.com/cherishthek/demodirector"]);
+  assert.equal(cache["https://github.com/cherishthek/demodirector"].sha, "c".repeat(40));
+  assert.ok(lookup(cache, "https://github.com/CherishtheK/DemoDirector", "c".repeat(40)));
 });

@@ -38,9 +38,9 @@ import { fileURLToPath } from "node:url";
 import { SKIP_DIRS } from "./docker/lib.mjs";
 import {
   parseTargetsFile, resultNotes, displayCounts, toCsv, summarizeCloneError,
-  normalizeGithubUrl, summaryLine, pickConcurrency, isRepoMissingError,
+  normalizeGithubUrl, shortName, summaryLine, pickConcurrency, isRepoMissingError,
 } from "./report.mjs";
-import { loadCache, saveCache, lookup, isCacheable, makeEntry, cachedNote } from "./cache.mjs";
+import { loadCache, saveCache, remember, lookup, isCacheable, makeEntry, cachedNote } from "./cache.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const REPORTS_DIR = path.join(HERE, "reports");
@@ -373,7 +373,6 @@ async function main() {
   mkdirSync(REPORTS_DIR, { recursive: true });
   const cache = loadCache(CACHE_FILE);
   const maxAgeDays = Number(process.env.SCORE_CACHE_MAX_AGE_DAYS) || undefined;
-  const cacheKeyFor = (p) => p.cloneUrl;
   const byIndex = new Map();
 
   let done = 0;
@@ -390,7 +389,7 @@ async function main() {
     writeCsv();
     const p = byIndex.get(i);
     if (p?.sha && !p.cached && isCacheable(result)) {
-      cache[cacheKeyFor(p)] = makeEntry(result, p.sha, TOOL_VERSION);
+      remember(cache, p.cloneUrl, makeEntry(result, p.sha, TOOL_VERSION));
       try {
         saveCache(CACHE_FILE, cache);
       } catch {
@@ -446,18 +445,33 @@ async function main() {
     });
     if (batch) console.error(`[batch] ${queue.length} to scan, ${concurrency} at a time`);
 
+    // Quiet mode prints a line only when a repo finishes, so a long scan would
+    // look like a hang. Show what is still running every 30s.
+    const inFlight = new Map();
+    const heartbeat = batch
+      ? setInterval(() => {
+          const now = Date.now();
+          const list = [...inFlight].map(([name, t0]) => `${name} (${Math.round((now - t0) / 1000)}s)`);
+          if (list.length) console.error(`[running] ${list.length} in progress: ${list.join(", ")}`);
+        }, 30_000)
+      : null;
+
     // Phase 2 — scan the rest with a bounded worker pool.
     await forEachWithConcurrency(queue, concurrency, async (p) => {
       const lines = [];
       let result;
+      inFlight.set(shortName(p.t), Date.now());
       try {
         result = await scoreRepo(p.t, token, (msg) => lines.push(msg), { cloneUrl: p.cloneUrl, notes: p.notes });
       } catch (err) {
         // One bad repo must not abort the rest of a 40-repo batch.
         result = { repoUrl: p.t, error: `unexpected error: ${err?.message ?? err}`, score: null };
+      } finally {
+        inFlight.delete(shortName(p.t));
       }
       finish(p.i, result, lines);
     });
+    if (heartbeat) clearInterval(heartbeat);
   }
 
   if (batch || targets.length > 1) {
