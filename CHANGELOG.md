@@ -6,17 +6,18 @@ Versioning follows `major.minor` (semver-style, patch omitted for this project's
 ## [1.10.0] - Unreleased
 
 ### Added
-- Scan cache (`reports/scan-cache.json`): a repo already scanned at the same
-  commit is not scanned again; its earlier result is reused and the row says
-  `cached result from <date> (commit <sha> unchanged; --force to rescan)`. The
-  commit comes from the availability pre-check's `git ls-remote`, so a cache hit
-  needs no clone and no Docker. Entries are used only if the commit, the tool
-  version and the age (default 7 days, `SCORE_CACHE_MAX_AGE_DAYS`) all still
-  match. Finished scans are cached even when a scanner couldn't analyse the repo
-  (no supported manifest, dependency resolution failed) since that repeats for
-  the same commit; hard errors and transient failures (auth, network, timeouts,
-  rate limits) are retried. `--force` ignores the cache. Batch runs end with a
-  `Done: N repos — X scanned, Y from cache, Z errors` summary.
+- Scan cache (`reports/scan-cache.json`): a repo already scanned is not scanned
+  again until it changes. Entries are keyed by clone URL and the repo's HEAD
+  commit (from the availability pre-check's `git ls-remote`), so a cache hit
+  needs no clone and no Docker. Failures are cached too (scan errors,
+  unanalysable repos, clone failures, timeouts) and not retried while the commit
+  is unchanged; the row says `cached result from <date> (commit <sha>
+  unchanged; --force to rescan)`. Not cached: failures caused by our setup
+  rather than the repo (bad/expired Snyk token, internal exceptions), which would
+  otherwise poison the whole list. Entries don't expire (optional
+  `SCORE_CACHE_MAX_AGE_DAYS`) and aren't invalidated by tool upgrades; `--force`
+  rescans everything. Batch runs end with a `Done: N repos — X scanned, Y from
+  cache, Z errors` summary.
 
 ## [1.9.0] - Unreleased
 

@@ -137,15 +137,15 @@ install warnings; counts and score are blank when the repo couldn't be scanned.
 
 ### Skipping repos that haven't changed
 
-Completed scans are remembered in `reports/scan-cache.json`. If a repo's
-latest commit is the same as when it was last scanned, the earlier result is
-reused (marked `cached result from <date> ...` in the notes) without cloning
-or starting Docker. A cached result is ignored when the repo has new commits,
-when this tool's version changed, or when it is older than 7 days
-(`SCORE_CACHE_MAX_AGE_DAYS`) — new vulnerabilities can appear without the repo
-changing. Pass `--force` to rescan everything. Scans that finished are cached
-even if a scanner couldn't analyse the repo (e.g. no supported manifest);
-errors and transient failures (auth, network, timeouts) are retried.
+Every scan outcome is remembered in `reports/scan-cache.json`, keyed by repo
+and its latest commit. A repo that hasn't changed since it was last scanned is
+**not scanned again** — including when that scan failed — and the earlier
+result is shown with a `cached result from <date> ...` note, without cloning
+or starting Docker. It is rescanned as soon as it has a new commit. Pass
+`--force` to rescan everything (e.g. after upgrading this tool, or to pick up
+newly published vulnerabilities). The one thing never cached is a failure
+caused by your setup rather than the repo (an invalid/expired `SNYK_TOKEN`, an
+internal error), so a bad token doesn't mark every repo as failed.
 
 Override the concurrency limit with `SCORE_CONCURRENCY` (e.g. lower it on a
 resource-constrained machine, or raise it if you have headroom):

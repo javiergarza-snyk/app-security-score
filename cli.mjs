@@ -410,20 +410,28 @@ async function main() {
   const toCheck = plan.filter((p) => !p.local && /^https?:\/\//i.test(p.cloneUrl));
   for (const p of plan) byIndex.set(p.i, p);
   const settled = new Set();
+  let unavailable = 0;
   await forEachWithConcurrency(toCheck, 16, async (p) => {
     const { exists, sha } = await precheckRepo(p.cloneUrl);
     if (!exists) {
       settled.add(p.i);
+      unavailable++;
       finish(p.i, { repoUrl: p.t, error: "Cannot access repository (not found or private)", score: null });
       return;
     }
     p.sha = sha;
     // Unchanged since an earlier scan: reuse that result, no sandbox needed.
-    const hit = force ? null : lookup(cache, p.cloneUrl, sha, { version: TOOL_VERSION, maxAgeDays });
+    const hit = force ? null : lookup(cache, p.cloneUrl, sha, { maxAgeDays });
     if (hit) {
       p.cached = true;
       settled.add(p.i);
-      finish(p.i, { ...hit.result, repoUrl: p.t, notes: [...p.notes, cachedNote(hit)] });
+      const base = { ...hit.result, repoUrl: p.t };
+      finish(
+        p.i,
+        base.error
+          ? { ...base, error: `${base.error} [${cachedNote(hit)}]` } // earlier failure, repo unchanged: don't retry
+          : { ...base, notes: [...p.notes, cachedNote(hit)] }
+      );
     }
   });
 
@@ -457,7 +465,7 @@ async function main() {
     const failed = results.filter((r) => r?.error).length;
     const noSha = plan.filter((p) => !p.local && !p.cached && !p.sha && !results[p.i]?.error).length;
     console.log(
-      `\nDone: ${targets.length} repos — ${targets.length - cachedCount - failed} scanned, ${cachedCount} from cache, ${failed} errors` +
+      `\nDone: ${targets.length} repos — ${targets.length - cachedCount - unavailable} scanned, ${cachedCount} from cache, ${failed} errors` +
         (noSha ? ` (${noSha} could not be cached: commit lookup unavailable)` : "")
     );
   }
