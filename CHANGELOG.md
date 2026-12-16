@@ -3,6 +3,19 @@
 All notable changes to this project are documented in this file.
 Versioning follows `major.minor` (semver-style, patch omitted for this project's size).
 
+## [1.6.0] - Unreleased
+
+### Fixed
+- `uv sync` failing in the Linux/musl sandbox because a dependency (e.g.
+  `lancedb`) has no wheel for that platform is no longer reported as an
+  "install warning". Snyk SCA reads `uv.lock`, which is platform-independent,
+  so the scan is unaffected; the skip is now just logged.
+- `pip install -r requirements.txt` failing on one package with no wheel for
+  the sandbox platform used to leave every dependency uninstalled. It now
+  retries requirement-by-requirement, and the install warning names the
+  packages that failed and shows pip's `ERROR:` line instead of the trailing
+  `[notice] new pip release` text.
+
 ## [1.5.0] - Unreleased
 
 ### Changed
