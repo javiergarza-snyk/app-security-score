@@ -3,6 +3,24 @@
 All notable changes to this project are documented in this file.
 Versioning follows `major.minor` (semver-style, patch omitted for this project's size).
 
+## [1.8.0] - Unreleased
+
+### Added
+- `--file <file>` scans every repo listed in a text file (one URL or local path
+  per line; blank lines and `#` comments ignored; duplicates dropped) and
+  writes `reports/scores-<timestamp>.csv` with the columns `Repo URL`,
+  `First Party Code results`, `dependencies results`, `score`, `notes`. The
+  CSV is rewritten after each repo finishes (rows in input order), so partial
+  results survive an interruption. Can be combined with positional targets.
+  Spreadsheet-formula characters at the start of a cell are defused.
+
+### Fixed
+- A repo that can't be cloned (not found / private) now reports git's actual
+  reason instead of a generic "stage1 never produced /work/repo" error, and
+  skips the pointless stage 2. Stage 2 timeouts also report the timeout.
+- An unexpected exception while scoring one repo no longer aborts the whole
+  batch; it becomes that repo's error row.
+
 ## [1.7.0] - Unreleased
 
 ### Changed

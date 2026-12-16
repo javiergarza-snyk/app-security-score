@@ -105,6 +105,29 @@ node cli.mjs \
   https://github.com/<owner-3>/<repo-3>
 ```
 
+### Scanning a list of repos to a CSV (`--file`)
+
+Put one repo URL (or local path) per line in a text file; blank lines and
+lines starting with `#` are ignored:
+
+```
+# hackathon-repos.txt
+https://github.com/<owner-1>/<repo-1>
+https://github.com/<owner-2>/<repo-2>
+```
+
+```
+node cli.mjs --file hackathon-repos.txt
+```
+
+Each repo's result is printed as it finishes, and a CSV is written to
+`reports/scores-<timestamp>.csv` (rewritten after every repo, rows in input
+order) with the columns `Repo URL`, `First Party Code results`,
+`dependencies results`, `score`, `notes`. Counts are `H:n M:n L:n` (critical
+folded into H). `notes` holds anything that went wrong for that repo — e.g.
+`Cannot access repository (not found or private)`, a scan that didn't run, or
+install warnings; counts and score are blank when the repo couldn't be scanned.
+
 Override the concurrency limit with `SCORE_CONCURRENCY` (e.g. lower it on a
 resource-constrained machine, or raise it if you have headroom):
 

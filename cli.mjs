@@ -24,6 +24,8 @@
 // Usage:
 //   SNYK_TOKEN=xxxx node cli.mjs <repo-url|local-path> [<repo-url|local-path> ...]
 //   SNYK_TOKEN=xxxx node cli.mjs --rebuild <repo-url>   # force image rebuild
+//   SNYK_TOKEN=xxxx node cli.mjs --file repos.txt       # one target per line; also
+//                                                       # writes reports/scores-<time>.csv
 
 import { randomUUID } from "node:crypto";
 import { spawn, spawnSync } from "node:child_process";
@@ -32,6 +34,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { SKIP_DIRS } from "./docker/lib.mjs";
+import { parseTargetsFile, resultNotes, displayCounts, toCsv, summarizeCloneError } from "./report.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const REPORTS_DIR = path.join(HERE, "reports");
@@ -205,6 +208,11 @@ async function scoreRepo(target, token, log) {
     if (install.status !== 0 && install.error) {
       return { repoUrl: label, error: `stage1 failed: ${install.error.message}`, score: null };
     }
+    if (install.status !== 0) {
+      // install.mjs only exits non-zero when the clone itself failed (repo not
+      // found, private, bad URL). Report git's own reason; stage 2 has nothing to scan.
+      return { repoUrl: label, error: summarizeCloneError(install.stderr), score: null };
+    }
 
     log("[stage 2/2] snyk test + snyk code test (credentialed)...");
     const scan = await run(
@@ -215,7 +223,8 @@ async function scoreRepo(target, token, log) {
     if (scan.stderr.trim()) log(scan.stderr.trim());
     const stdout = (scan.stdout ?? "").trim();
     if (!stdout) {
-      return { repoUrl: label, error: `stage2 produced no output (exit ${scan.status})`, score: null };
+      const why = scan.error ? scan.error.message : `exit ${scan.status}`;
+      return { repoUrl: label, error: `stage2 produced no output (${why})`, score: null };
     }
     try {
       return JSON.parse(stdout);
@@ -225,12 +234,6 @@ async function scoreRepo(target, token, log) {
   } finally {
     await run("docker", ["volume", "rm", "-f", volume]);
   }
-}
-
-// Critical is folded into "High" for the printed summary, per the requested
-// First-party Code / Dependencies H:n M:n L:n format.
-function displayCounts(counts) {
-  return { H: (counts.critical ?? 0) + (counts.high ?? 0), M: counts.medium ?? 0, L: counts.low ?? 0 };
 }
 
 function printResult(result) {
@@ -245,10 +248,7 @@ function printResult(result) {
   console.log(`  Dependencies:      H:${deps.H} M:${deps.M} L:${deps.L}`);
   console.log(`  Score: ${result.score}/10`);
 
-  const notes = [];
-  if (!result.coverage?.sca) notes.push(`Dependency scan did not run (${result.sca.error})`);
-  if (!result.coverage?.sast) notes.push(`Code scan did not run (${result.sast.error})`);
-  for (const w of result.installWarnings ?? []) notes.push(`install warning: ${w}`);
+  const notes = resultNotes(result);
   if (notes.length) {
     console.log("  Notes:");
     for (const n of notes) console.log(`    - ${n}`);
@@ -280,26 +280,92 @@ export async function forEachWithConcurrency(items, limit, worker) {
   await Promise.all(Array.from({ length: Math.min(limit, items.length) }, runNext));
 }
 
+// Pulls "--file <path>" out of argv. Returns the remaining args and the file path.
+export function extractFileFlag(argv) {
+  const rest = [];
+  const files = [];
+  for (let i = 0; i < argv.length; i++) {
+    if (argv[i] === "--file") {
+      const value = argv[i + 1];
+      if (!value || value.startsWith("--")) throw new Error("--file requires a path: --file <file>");
+      files.push(value);
+      i++;
+    } else if (argv[i].startsWith("--file=")) {
+      files.push(argv[i].slice("--file=".length));
+    } else {
+      rest.push(argv[i]);
+    }
+  }
+  return { rest, files };
+}
+
 async function main() {
   const argv = process.argv.slice(2);
   const rebuild = argv.includes("--rebuild");
-  const targets = argv.filter((a) => a !== "--rebuild");
+  let parsed;
+  try {
+    parsed = extractFileFlag(argv.filter((a) => a !== "--rebuild"));
+  } catch (err) {
+    fail(err.message);
+  }
+  const unknownFlag = parsed.rest.find((a) => a.startsWith("--"));
+  if (unknownFlag) fail(`unknown option ${unknownFlag}`);
+
+  const fromFiles = [];
+  for (const file of parsed.files) {
+    try {
+      fromFiles.push(...parseTargetsFile(file));
+    } catch (err) {
+      fail(`cannot read ${file}: ${err.message}`);
+    }
+  }
+  const batch = parsed.files.length > 0;
+  const targets = [...new Set([...fromFiles, ...parsed.rest])];
   if (targets.length === 0) {
-    fail("usage: node cli.mjs [--rebuild] <repo-url|local-path> [<repo-url|local-path> ...]");
+    fail(
+      batch
+        ? `no repos found in ${parsed.files.join(", ")} (one URL or path per line; # for comments)`
+        : "usage: node cli.mjs [--rebuild] [--file <file>] <repo-url|local-path> [<repo-url|local-path> ...]"
+    );
   }
 
   const token = process.env.SNYK_TOKEN;
   checkPrereqs(token);
   ensureImage(rebuild);
 
-  await forEachWithConcurrency(targets, CONCURRENCY, async (target) => {
+  // Results are kept in input order and the CSV is rewritten after every
+  // finished repo, so a crash or Ctrl-C halfway through 40 repos keeps the rest.
+  const results = new Array(targets.length);
+  const csvPath = batch ? path.join(REPORTS_DIR, `scores-${timestamp()}.csv`) : null;
+  if (csvPath) mkdirSync(REPORTS_DIR, { recursive: true });
+  const writeCsv = () => csvPath && writeFileSync(csvPath, toCsv(results.filter(Boolean)));
+
+  let done = 0;
+  await forEachWithConcurrency(targets.map((t, i) => ({ t, i })), CONCURRENCY, async ({ t, i }) => {
     const lines = [];
     const log = (msg) => lines.push(msg);
-    const result = await scoreRepo(target, token, log);
+    let result;
+    try {
+      result = await scoreRepo(t, token, log);
+    } catch (err) {
+      // One bad repo must not abort the rest of a 40-repo batch.
+      result = { repoUrl: t, error: `unexpected error: ${err?.message ?? err}`, score: null };
+    }
     if (lines.length) console.error(`\n${lines.join("\n")}`);
     printResult(result);
     persistReport(result);
+    results[i] = result;
+    writeCsv();
+    if (batch) console.error(`[progress] ${++done}/${targets.length} done`);
   });
+
+  if (csvPath) console.log(`\nCSV written to ${csvPath}`);
+}
+
+function timestamp() {
+  const d = new Date();
+  const p = (n) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}-${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}`;
 }
 
 // Import-safe: pure helpers above (isLocalTarget) are unit-testable without
