@@ -3,6 +3,18 @@
 All notable changes to this project are documented in this file.
 Versioning follows `major.minor` (semver-style, patch omitted for this project's size).
 
+## [1.10.0] - Unreleased
+
+### Added
+- Scan cache (`reports/scan-cache.json`): a repo already scanned at the same
+  commit is not scanned again; its earlier result is reused and the row says
+  `cached result from <date> (commit <sha> unchanged; --force to rescan)`. The
+  commit comes from the availability pre-check's `git ls-remote`, so a cache hit
+  needs no clone and no Docker. Entries are used only if the commit, the tool
+  version and the age (default 7 days, `SCORE_CACHE_MAX_AGE_DAYS`) all still
+  match. Only complete successful scans are cached; errors and runs where a
+  scan didn't execute are retried. `--force` ignores the cache.
+
 ## [1.9.0] - Unreleased
 
 ### Changed

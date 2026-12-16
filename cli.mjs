@@ -24,6 +24,8 @@
 // Usage:
 //   SNYK_TOKEN=xxxx node cli.mjs <repo-url|local-path> [<repo-url|local-path> ...]
 //   SNYK_TOKEN=xxxx node cli.mjs --rebuild <repo-url>   # force image rebuild
+//   SNYK_TOKEN=xxxx node cli.mjs --force <repo-url>     # ignore the scan cache
+// Repos already scanned at the same commit are skipped (reports/scan-cache.json).
 //   SNYK_TOKEN=xxxx node cli.mjs --file repos.txt       # one target per line; also
 //                                                       # writes reports/scores-<time>.csv
 
@@ -38,10 +40,13 @@ import {
   parseTargetsFile, resultNotes, displayCounts, toCsv, summarizeCloneError,
   normalizeGithubUrl, summaryLine, pickConcurrency, isRepoMissingError,
 } from "./report.mjs";
+import { loadCache, saveCache, lookup, isCacheable, makeEntry, cachedNote } from "./cache.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const REPORTS_DIR = path.join(HERE, "reports");
 const IMAGE = "app-security-score:latest";
+const CACHE_FILE = path.join(REPORTS_DIR, "scan-cache.json");
+const TOOL_VERSION = JSON.parse(readFileSync(path.join(HERE, "package.json"), "utf8")).version;
 
 const DOCKER_HARDENING = [
   "--rm",
@@ -314,6 +319,8 @@ export function precheckRepo(cloneUrl, timeoutMs = 20_000) {
     timeoutMs,
   }).then((r) => ({
     exists: !(r.status !== 0 && !r.error && isRepoMissingError(r.stderr)),
+    // `ls-remote ... HEAD` prints "<sha>\tHEAD"; the sha identifies the repo state.
+    sha: r.status === 0 ? /^([0-9a-f]{40,64})\s+HEAD\s*$/m.exec(r.stdout)?.[1] : undefined,
   }));
 }
 
@@ -325,9 +332,10 @@ function dockerMemBytes() {
 async function main() {
   const argv = process.argv.slice(2);
   const rebuild = argv.includes("--rebuild");
+  const force = argv.includes("--force");
   let parsed;
   try {
-    parsed = extractFileFlag(argv.filter((a) => a !== "--rebuild"));
+    parsed = extractFileFlag(argv.filter((a) => a !== "--rebuild" && a !== "--force"));
   } catch (err) {
     fail(err.message);
   }
@@ -348,7 +356,7 @@ async function main() {
     fail(
       batch
         ? `no repos found in ${parsed.files.join(", ")} (one URL or path per line; # for comments)`
-        : "usage: node cli.mjs [--rebuild] [--file <file>] <repo-url|local-path> [<repo-url|local-path> ...]"
+        : "usage: node cli.mjs [--rebuild] [--force] [--file <file>] <repo-url|local-path> [<repo-url|local-path> ...]"
     );
   }
 
@@ -362,6 +370,12 @@ async function main() {
   if (csvPath) mkdirSync(REPORTS_DIR, { recursive: true });
   const writeCsv = () => csvPath && writeFileSync(csvPath, toCsv(results.filter(Boolean)));
 
+  mkdirSync(REPORTS_DIR, { recursive: true });
+  const cache = loadCache(CACHE_FILE);
+  const maxAgeDays = Number(process.env.SCORE_CACHE_MAX_AGE_DAYS) || undefined;
+  const cacheKeyFor = (p) => p.cloneUrl;
+  const byIndex = new Map();
+
   let done = 0;
   const finish = (i, result, logLines = []) => {
     results[i] = result;
@@ -374,6 +388,15 @@ async function main() {
     }
     persistReport(result);
     writeCsv();
+    const p = byIndex.get(i);
+    if (p?.sha && !p.cached && isCacheable(result)) {
+      cache[cacheKeyFor(p)] = makeEntry(result, p.sha, TOOL_VERSION);
+      try {
+        saveCache(CACHE_FILE, cache);
+      } catch {
+        // cache is an optimization; never fail a scan because it can't be saved
+      }
+    }
   };
 
   // Phase 1 — availability pre-check, all remote targets at once, before any
@@ -385,16 +408,26 @@ async function main() {
     return { t, i, cloneUrl: norm?.cloneUrl ?? t, notes: norm?.note ? [norm.note] : [] };
   });
   const toCheck = plan.filter((p) => !p.local && /^https?:\/\//i.test(p.cloneUrl));
-  const missing = new Set();
+  for (const p of plan) byIndex.set(p.i, p);
+  const settled = new Set();
   await forEachWithConcurrency(toCheck, 16, async (p) => {
-    const { exists } = await precheckRepo(p.cloneUrl);
+    const { exists, sha } = await precheckRepo(p.cloneUrl);
     if (!exists) {
-      missing.add(p.i);
+      settled.add(p.i);
       finish(p.i, { repoUrl: p.t, error: "Cannot access repository (not found or private)", score: null });
+      return;
+    }
+    p.sha = sha;
+    // Unchanged since an earlier scan: reuse that result, no sandbox needed.
+    const hit = force ? null : lookup(cache, p.cloneUrl, sha, { version: TOOL_VERSION, maxAgeDays });
+    if (hit) {
+      p.cached = true;
+      settled.add(p.i);
+      finish(p.i, { ...hit.result, repoUrl: p.t, notes: [...p.notes, cachedNote(hit)] });
     }
   });
 
-  const queue = plan.filter((p) => !missing.has(p.i));
+  const queue = plan.filter((p) => !settled.has(p.i));
   if (queue.length > 0) {
     ensureImage(rebuild);
     const concurrency = pickConcurrency({
