@@ -24,6 +24,8 @@
 // Usage:
 //   SNYK_TOKEN=xxxx node cli.mjs <repo-url|local-path> [<repo-url|local-path> ...]
 //   SNYK_TOKEN=xxxx node cli.mjs --rebuild <repo-url>   # force image rebuild
+//   SNYK_TOKEN=xxxx node cli.mjs --file repos.txt       # one target per line; also
+//                                                       # writes reports/scores-<time>.csv
 
 import { randomUUID } from "node:crypto";
 import { spawn, spawnSync } from "node:child_process";
@@ -32,11 +34,14 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { SKIP_DIRS } from "./docker/lib.mjs";
+import {
+  parseTargetsFile, resultNotes, displayCounts, toCsv, summarizeCloneError,
+  normalizeGithubUrl, summaryLine, pickConcurrency, isRepoMissingError,
+} from "./report.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const REPORTS_DIR = path.join(HERE, "reports");
 const IMAGE = "app-security-score:latest";
-const CONCURRENCY = Math.max(1, Number(process.env.SCORE_CONCURRENCY) || 4);
 
 const DOCKER_HARDENING = [
   "--rm",
@@ -181,7 +186,7 @@ async function copyLocalIntoVolume(localPath, volume, log) {
   }
 }
 
-async function scoreRepo(target, token, log) {
+async function scoreRepo(target, token, log, { cloneUrl, notes } = {}) {
   const local = isLocalTarget(target);
   const label = local ? path.resolve(target) : target;
   const volume = `app-security-score-${randomUUID()}`;
@@ -198,12 +203,17 @@ async function scoreRepo(target, token, log) {
     log(`[stage 1/2] ${local ? "install" : "clone + install"} (no credentials)...`);
     const install = await run(
       "docker",
-      ["run", ...DOCKER_HARDENING, "-v", `${volume}:/work`, IMAGE, "node", "/app/install.mjs", local ? "--local" : label],
+      ["run", ...DOCKER_HARDENING, "-v", `${volume}:/work`, IMAGE, "node", "/app/install.mjs", local ? "--local" : (cloneUrl ?? label)],
       { timeoutMs: 5 * 60_000 }
     );
     if (install.stderr.trim()) log(install.stderr.trim());
     if (install.status !== 0 && install.error) {
       return { repoUrl: label, error: `stage1 failed: ${install.error.message}`, score: null };
+    }
+    if (install.status !== 0) {
+      // install.mjs only exits non-zero when the clone itself failed (repo not
+      // found, private, bad URL). Report git's own reason; stage 2 has nothing to scan.
+      return { repoUrl: label, error: summarizeCloneError(install.stderr), score: null };
     }
 
     log("[stage 2/2] snyk test + snyk code test (credentialed)...");
@@ -215,22 +225,18 @@ async function scoreRepo(target, token, log) {
     if (scan.stderr.trim()) log(scan.stderr.trim());
     const stdout = (scan.stdout ?? "").trim();
     if (!stdout) {
-      return { repoUrl: label, error: `stage2 produced no output (exit ${scan.status})`, score: null };
+      const why = scan.error ? scan.error.message : `exit ${scan.status}`;
+      return { repoUrl: label, error: `stage2 produced no output (${why})`, score: null };
     }
     try {
-      return JSON.parse(stdout);
+      const parsed = JSON.parse(stdout);
+      return notes?.length ? { ...parsed, notes: [...notes, ...(parsed.notes ?? [])] } : parsed;
     } catch {
       return { repoUrl: label, error: "stage2 output was not valid JSON", score: null };
     }
   } finally {
     await run("docker", ["volume", "rm", "-f", volume]);
   }
-}
-
-// Critical is folded into "High" for the printed summary, per the requested
-// First-party Code / Dependencies H:n M:n L:n format.
-function displayCounts(counts) {
-  return { H: (counts.critical ?? 0) + (counts.high ?? 0), M: counts.medium ?? 0, L: counts.low ?? 0 };
 }
 
 function printResult(result) {
@@ -245,10 +251,7 @@ function printResult(result) {
   console.log(`  Dependencies:      H:${deps.H} M:${deps.M} L:${deps.L}`);
   console.log(`  Score: ${result.score}/10`);
 
-  const notes = [];
-  if (!result.coverage?.sca) notes.push(`Dependency scan did not run (${result.sca.error})`);
-  if (!result.coverage?.sast) notes.push(`Code scan did not run (${result.sast.error})`);
-  for (const w of result.installWarnings ?? []) notes.push(`install warning: ${w}`);
+  const notes = resultNotes(result);
   if (notes.length) {
     console.log("  Notes:");
     for (const n of notes) console.log(`    - ${n}`);
@@ -280,26 +283,149 @@ export async function forEachWithConcurrency(items, limit, worker) {
   await Promise.all(Array.from({ length: Math.min(limit, items.length) }, runNext));
 }
 
+// Pulls "--file <path>" out of argv. Returns the remaining args and the file path.
+export function extractFileFlag(argv) {
+  const rest = [];
+  const files = [];
+  for (let i = 0; i < argv.length; i++) {
+    if (argv[i] === "--file") {
+      const value = argv[i + 1];
+      if (!value || value.startsWith("--")) throw new Error("--file requires a path: --file <file>");
+      files.push(value);
+      i++;
+    } else if (argv[i].startsWith("--file=")) {
+      files.push(argv[i].slice("--file=".length));
+    } else {
+      rest.push(argv[i]);
+    }
+  }
+  return { rest, files };
+}
+
+// Cheap, unauthenticated "does this repo exist?" check run on the host before
+// any Docker work: `git ls-remote` talks to the remote but clones nothing and
+// runs no repo code. Host git config/credentials are ignored so the answer
+// matches what the credential-less sandbox would see. Fail-open: only a
+// definite "not found / needs auth" stops a target; TLS, DNS or timeout
+// problems let it through to the sandbox, which has its own CA setup.
+export function precheckRepo(cloneUrl, timeoutMs = 20_000) {
+  return run("git", ["-c", "credential.helper=", "ls-remote", "--quiet", "--", cloneUrl, "HEAD"], {
+    env: { GIT_TERMINAL_PROMPT: "0", GIT_ASKPASS: "true", GIT_CONFIG_GLOBAL: os.devNull, GIT_CONFIG_NOSYSTEM: "1" },
+    timeoutMs,
+  }).then((r) => ({
+    exists: !(r.status !== 0 && !r.error && isRepoMissingError(r.stderr)),
+  }));
+}
+
+function dockerMemBytes() {
+  const r = spawnSync("docker", ["info", "--format", "{{.MemTotal}}"], { encoding: "utf8" });
+  return Number(r.stdout) || 0;
+}
+
 async function main() {
   const argv = process.argv.slice(2);
   const rebuild = argv.includes("--rebuild");
-  const targets = argv.filter((a) => a !== "--rebuild");
+  let parsed;
+  try {
+    parsed = extractFileFlag(argv.filter((a) => a !== "--rebuild"));
+  } catch (err) {
+    fail(err.message);
+  }
+  const unknownFlag = parsed.rest.find((a) => a.startsWith("--"));
+  if (unknownFlag) fail(`unknown option ${unknownFlag}`);
+
+  const fromFiles = [];
+  for (const file of parsed.files) {
+    try {
+      fromFiles.push(...parseTargetsFile(file));
+    } catch (err) {
+      fail(`cannot read ${file}: ${err.message}`);
+    }
+  }
+  const batch = parsed.files.length > 0;
+  const targets = [...new Set([...fromFiles, ...parsed.rest])];
   if (targets.length === 0) {
-    fail("usage: node cli.mjs [--rebuild] <repo-url|local-path> [<repo-url|local-path> ...]");
+    fail(
+      batch
+        ? `no repos found in ${parsed.files.join(", ")} (one URL or path per line; # for comments)`
+        : "usage: node cli.mjs [--rebuild] [--file <file>] <repo-url|local-path> [<repo-url|local-path> ...]"
+    );
   }
 
   const token = process.env.SNYK_TOKEN;
   checkPrereqs(token);
-  ensureImage(rebuild);
 
-  await forEachWithConcurrency(targets, CONCURRENCY, async (target) => {
-    const lines = [];
-    const log = (msg) => lines.push(msg);
-    const result = await scoreRepo(target, token, log);
-    if (lines.length) console.error(`\n${lines.join("\n")}`);
-    printResult(result);
+  // Results are kept in input order and the CSV is rewritten after every
+  // finished repo, so a crash or Ctrl-C halfway through 40 repos keeps the rest.
+  const results = new Array(targets.length);
+  const csvPath = batch ? path.join(REPORTS_DIR, `scores-${timestamp()}.csv`) : null;
+  if (csvPath) mkdirSync(REPORTS_DIR, { recursive: true });
+  const writeCsv = () => csvPath && writeFileSync(csvPath, toCsv(results.filter(Boolean)));
+
+  let done = 0;
+  const finish = (i, result, logLines = []) => {
+    results[i] = result;
+    if (batch) {
+      // Quiet mode: exactly one line per repo.
+      console.log(summaryLine(result, { index: ++done, total: targets.length }));
+    } else {
+      if (logLines.length) console.error(`\n${logLines.join("\n")}`);
+      printResult(result);
+    }
     persistReport(result);
+    writeCsv();
+  };
+
+  // Phase 1 — availability pre-check, all remote targets at once, before any
+  // Docker work. Missing/private repos are reported immediately; a list that is
+  // entirely bad never builds or starts a container.
+  const plan = targets.map((t, i) => {
+    if (isLocalTarget(t)) return { t, i, local: true };
+    const norm = normalizeGithubUrl(t);
+    return { t, i, cloneUrl: norm?.cloneUrl ?? t, notes: norm?.note ? [norm.note] : [] };
   });
+  const toCheck = plan.filter((p) => !p.local && /^https?:\/\//i.test(p.cloneUrl));
+  const missing = new Set();
+  await forEachWithConcurrency(toCheck, 16, async (p) => {
+    const { exists } = await precheckRepo(p.cloneUrl);
+    if (!exists) {
+      missing.add(p.i);
+      finish(p.i, { repoUrl: p.t, error: "Cannot access repository (not found or private)", score: null });
+    }
+  });
+
+  const queue = plan.filter((p) => !missing.has(p.i));
+  if (queue.length > 0) {
+    ensureImage(rebuild);
+    const concurrency = pickConcurrency({
+      envValue: process.env.SCORE_CONCURRENCY,
+      batch,
+      cpus: os.cpus().length,
+      memBytes: batch ? dockerMemBytes() : 0,
+    });
+    if (batch) console.error(`[batch] ${queue.length} to scan, ${concurrency} at a time`);
+
+    // Phase 2 — scan the rest with a bounded worker pool.
+    await forEachWithConcurrency(queue, concurrency, async (p) => {
+      const lines = [];
+      let result;
+      try {
+        result = await scoreRepo(p.t, token, (msg) => lines.push(msg), { cloneUrl: p.cloneUrl, notes: p.notes });
+      } catch (err) {
+        // One bad repo must not abort the rest of a 40-repo batch.
+        result = { repoUrl: p.t, error: `unexpected error: ${err?.message ?? err}`, score: null };
+      }
+      finish(p.i, result, lines);
+    });
+  }
+
+  if (csvPath) console.log(`\nCSV written to ${csvPath}`);
+}
+
+function timestamp() {
+  const d = new Date();
+  const p = (n) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}-${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}`;
 }
 
 // Import-safe: pure helpers above (isLocalTarget) are unit-testable without

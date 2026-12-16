@@ -3,6 +3,44 @@
 All notable changes to this project are documented in this file.
 Versioning follows `major.minor` (semver-style, patch omitted for this project's size).
 
+## [1.9.0] - Unreleased
+
+### Changed
+- `--file` batch mode is now quiet: one line per repo (`[n/N] owner/repo`,
+  SAST counts, SCA counts, score, and any notes/errors summarized to one
+  line). Full detail stays in the CSV and `reports/*.json`.
+- Repos are checked for availability before any Docker work: an unauthenticated
+  `git ls-remote` on the host (all targets at once, no clone, no repo code
+  run). Missing/private repos fail in ~1s, and if every target is bad no image
+  is built and no container starts. Only a definite "not found / needs auth"
+  stops a target; TLS/DNS/timeouts fall through to the sandbox.
+- GitHub web URLs (`.../tree/<branch>`, `.git`, trailing slash) are reduced to
+  `https://github.com/<owner>/<repo>`; the default branch is scanned and a note
+  says what was ignored.
+- Batch concurrency now defaults to one slot per CPU and per GiB of Docker
+  memory, capped at 8 (single/few-target runs stay at 4).
+  `SCORE_CONCURRENCY` still overrides.
+- `snyk test` (SCA) and `snyk code test` (SAST) now run at the same time inside
+  the scan container instead of one after the other.
+
+## [1.8.0] - Unreleased
+
+### Added
+- `--file <file>` scans every repo listed in a text file (one URL or local path
+  per line; blank lines and `#` comments ignored; duplicates dropped) and
+  writes `reports/scores-<timestamp>.csv` with the columns `Repo URL`,
+  `First Party Code results`, `dependencies results`, `score`, `notes`. The
+  CSV is rewritten after each repo finishes (rows in input order), so partial
+  results survive an interruption. Can be combined with positional targets.
+  Spreadsheet-formula characters at the start of a cell are defused.
+
+### Fixed
+- A repo that can't be cloned (not found / private) now reports git's actual
+  reason instead of a generic "stage1 never produced /work/repo" error, and
+  skips the pointless stage 2. Stage 2 timeouts also report the timeout.
+- An unexpected exception while scoring one repo no longer aborts the whole
+  batch; it becomes that repo's error row.
+
 ## [1.7.0] - Unreleased
 
 ### Changed

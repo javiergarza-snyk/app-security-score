@@ -1,7 +1,7 @@
 // Shared helpers used by both container stages (install.mjs, scan.mjs).
 // Runs INSIDE the sandbox container only.
 
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import path from "node:path";
 
@@ -175,12 +175,13 @@ export function installPythonDeps(repoDir, log) {
   return warnings;
 }
 
-export function runJson(cmd, args, cwd) {
-  const res = spawnSync(cmd, args, { cwd, encoding: "utf8", maxBuffer: 1024 * 1024 * 64 });
-  const stdout = (res.stdout ?? "").trim();
-  const stderr = (res.stderr ?? "").trim();
+// Interprets a finished command's stdout/stderr the same way for both the
+// sync and async runners.
+export function parseJsonResult(stdoutRaw, stderrRaw, status) {
+  const stdout = (stdoutRaw ?? "").trim();
+  const stderr = (stderrRaw ?? "").trim();
   if (!stdout) {
-    return { error: stderr || `no output (exit ${res.status})`, raw: null };
+    return { error: stderr || `no output (exit ${status})`, raw: null };
   }
   let parsed;
   try {
@@ -195,6 +196,25 @@ export function runJson(cmd, args, cwd) {
     return { error: parsed.error ?? "scan reported ok:false", raw: null };
   }
   return { raw: parsed, error: null };
+}
+
+export function runJson(cmd, args, cwd) {
+  const res = spawnSync(cmd, args, { cwd, encoding: "utf8", maxBuffer: 1024 * 1024 * 64 });
+  return parseJsonResult(res.stdout, res.stderr, res.status);
+}
+
+// Same as runJson but non-blocking, so SCA and SAST can run at the same time.
+export function runJsonAsync(cmd, args, cwd) {
+  return new Promise((resolve) => {
+    const child = spawn(cmd, args, { cwd });
+    let stdout = "";
+    let stderr = "";
+    child.stdout.on("data", (d) => (stdout += d));
+    child.stderr.on("data", (d) => (stderr += d));
+    child.on("error", (err) => resolve({ error: err.message, raw: null }));
+    child.on("close", (status) => resolve(parseJsonResult(stdout, stderr, status)));
+    child.stdin.end();
+  });
 }
 
 export function tallySca(raw) {

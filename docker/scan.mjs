@@ -5,7 +5,7 @@
 
 import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
-import { runJson, tallySca, tallySast, computeScore } from "./lib.mjs";
+import { runJsonAsync, tallySca, tallySast, computeScore } from "./lib.mjs";
 
 const WORK_DIR = process.env.WORK_DIR ?? "/work";
 const repoDir = path.join(WORK_DIR, "repo");
@@ -30,10 +30,12 @@ if (existsSync(statusPath)) {
   }
 }
 
-log("[snyk] running `snyk test --all-projects --json` (SCA)...");
-const sca = runJson("snyk", ["test", "--all-projects", "--json"], repoDir);
-log("[snyk] running `snyk code test --json` (SAST)...");
-const sast = runJson("snyk", ["code", "test", "--json"], repoDir);
+// SCA and SAST are independent, so run them at the same time.
+log("[snyk] running `snyk test --all-projects --json` (SCA) and `snyk code test --json` (SAST) in parallel...");
+const [sca, sast] = await Promise.all([
+  runJsonAsync("snyk", ["test", "--all-projects", "--json"], repoDir),
+  runJsonAsync("snyk", ["code", "test", "--json"], repoDir),
+]);
 
 const scaTally = tallySca(sca.raw);
 const sastTally = tallySast(sast.raw);

@@ -105,6 +105,36 @@ node cli.mjs \
   https://github.com/<owner-3>/<repo-3>
 ```
 
+### Scanning a list of repos to a CSV (`--file`)
+
+Put one repo URL (or local path) per line in a text file; blank lines and
+lines starting with `#` are ignored:
+
+```
+# hackathon-repos.txt
+https://github.com/<owner-1>/<repo-1>
+https://github.com/<owner-2>/<repo-2>
+```
+
+```
+node cli.mjs --file hackathon-repos.txt
+```
+
+Output is quiet: one line per repo as it finishes, e.g.
+`[3/30] owner/repo  SAST H:0 M:0 L:2 | SCA H:1 M:0 L:0 | score 9.1/10 | note`,
+or `ERROR: ...` for a repo that couldn't be scanned. Repos are first checked
+for availability (no clone, no Docker), so missing or private repos fail
+within a second or two. GitHub URLs like `.../tree/<branch>` are accepted but
+scan the default branch (noted in the output). Concurrency scales with your
+CPUs and Docker memory (max 8); set `SCORE_CONCURRENCY` to override. A CSV is
+written to
+`reports/scores-<timestamp>.csv` (rewritten after every repo, rows in input
+order) with the columns `Repo URL`, `First Party Code results`,
+`dependencies results`, `score`, `notes`. Counts are `H:n M:n L:n` (critical
+folded into H). `notes` holds anything that went wrong for that repo — e.g.
+`Cannot access repository (not found or private)`, a scan that didn't run, or
+install warnings; counts and score are blank when the repo couldn't be scanned.
+
 Override the concurrency limit with `SCORE_CONCURRENCY` (e.g. lower it on a
 resource-constrained machine, or raise it if you have headroom):
 
