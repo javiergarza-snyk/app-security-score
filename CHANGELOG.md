@@ -12,8 +12,11 @@ Versioning follows `major.minor` (semver-style, patch omitted for this project's
   commit comes from the availability pre-check's `git ls-remote`, so a cache hit
   needs no clone and no Docker. Entries are used only if the commit, the tool
   version and the age (default 7 days, `SCORE_CACHE_MAX_AGE_DAYS`) all still
-  match. Only complete successful scans are cached; errors and runs where a
-  scan didn't execute are retried. `--force` ignores the cache.
+  match. Finished scans are cached even when a scanner couldn't analyse the repo
+  (no supported manifest, dependency resolution failed) since that repeats for
+  the same commit; hard errors and transient failures (auth, network, timeouts,
+  rate limits) are retried. `--force` ignores the cache. Batch runs end with a
+  `Done: N repos — X scanned, Y from cache, Z errors` summary.
 
 ## [1.9.0] - Unreleased
 

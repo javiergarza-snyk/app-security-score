@@ -143,8 +143,9 @@ reused (marked `cached result from <date> ...` in the notes) without cloning
 or starting Docker. A cached result is ignored when the repo has new commits,
 when this tool's version changed, or when it is older than 7 days
 (`SCORE_CACHE_MAX_AGE_DAYS`) — new vulnerabilities can appear without the repo
-changing. Pass `--force` to rescan everything. Failed or partial scans are
-never cached.
+changing. Pass `--force` to rescan everything. Scans that finished are cached
+even if a scanner couldn't analyse the repo (e.g. no supported manifest);
+errors and transient failures (auth, network, timeouts) are retried.
 
 Override the concurrency limit with `SCORE_CONCURRENCY` (e.g. lower it on a
 resource-constrained machine, or raise it if you have headroom):

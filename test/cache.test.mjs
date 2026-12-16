@@ -14,12 +14,20 @@ test("cacheKey: case, .git and trailing slash don't create duplicate entries", (
   assert.equal(cacheKey("https://github.com/A/B.git"), cacheKey("https://github.com/a/b/"));
 });
 
-test("isCacheable: only complete successful scans are remembered", () => {
+test("isCacheable: stable outcomes are cached (even when a scanner can't analyse the repo); transient failures are not", () => {
   assert.equal(isCacheable(good), true);
   assert.equal(isCacheable({ ...good, error: "x" }), false);
   assert.equal(isCacheable({ ...good, score: null }), false);
-  assert.equal(isCacheable({ ...good, coverage: { sca: false, sast: true } }), false);
-  assert.equal(isCacheable({ ...good, coverage: { sca: true, sast: false } }), false);
+  // deterministic for the same commit -> cache it
+  const noManifest = { ...good, coverage: { sca: false, sast: true }, sca: { error: "Could not detect supported target files in /work/repo." } };
+  assert.equal(isCacheable(noManifest), true);
+  const depsFail = { ...good, coverage: { sca: false, sast: true }, sca: { error: "Failed to get dependencies for all 1 potential projects." } };
+  assert.equal(isCacheable(depsFail), true);
+  // transient -> retry next time
+  assert.equal(isCacheable({ ...good, coverage: { sca: true, sast: false }, sast: { error: "Use `snyk auth` to authenticate." } }), false);
+  assert.equal(isCacheable({ ...good, sca: { error: "connect ETIMEDOUT 1.2.3.4:443" } }), false);
+  assert.equal(isCacheable({ ...good, sast: { error: "no output (exit null)" } }), false);
+  assert.equal(isCacheable({ ...good, sca: { error: "429 Too Many Requests" } }), false);
 });
 
 test("lookup: hit only for same commit, same tool version, and fresh enough", () => {

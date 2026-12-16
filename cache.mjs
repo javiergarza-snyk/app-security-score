@@ -28,10 +28,20 @@ export function saveCache(file, cache) {
   renameSync(tmp, file); // atomic: an interrupted run can't leave a half-written cache
 }
 
-// Only complete, successful scans are worth remembering: errors and runs where
-// a scan didn't execute should be retried next time.
+// Failures that say nothing about the repo and may well succeed next time.
+export function isTransientScanError(message) {
+  return /snyk auth|authenticat|unauthori[sz]ed|\b40[13]\b|\b429\b|rate.?limit|\b5\d\d\b|timed? ?out|ETIMEDOUT|ECONN|ENOTFOUND|EAI_AGAIN|network|socket|TLS|certificate|no output \(exit/i.test(
+    message ?? ""
+  );
+}
+
+// A finished scan is worth remembering even if a scanner couldn't analyse this
+// repo (e.g. "no supported manifest", "failed to get dependencies"): that result
+// repeats for the same commit. Hard errors and transient failures (auth, network,
+// timeouts) are not remembered, so they are retried next time.
 export function isCacheable(result) {
-  return Boolean(result) && !result.error && result.score != null && result.coverage?.sca === true && result.coverage?.sast === true;
+  if (!result || result.error || result.score == null) return false;
+  return ![result.sca?.error, result.sast?.error].some((e) => e && isTransientScanError(e));
 }
 
 export function makeEntry(result, sha, version, now = Date.now()) {

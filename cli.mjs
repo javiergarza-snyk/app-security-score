@@ -452,7 +452,16 @@ async function main() {
     });
   }
 
-  if (csvPath) console.log(`\nCSV written to ${csvPath}`);
+  if (batch || targets.length > 1) {
+    const cachedCount = plan.filter((p) => p.cached).length;
+    const failed = results.filter((r) => r?.error).length;
+    const noSha = plan.filter((p) => !p.local && !p.cached && !p.sha && !results[p.i]?.error).length;
+    console.log(
+      `\nDone: ${targets.length} repos — ${targets.length - cachedCount - failed} scanned, ${cachedCount} from cache, ${failed} errors` +
+        (noSha ? ` (${noSha} could not be cached: commit lookup unavailable)` : "")
+    );
+  }
+  if (csvPath) console.log(`CSV written to ${csvPath}`);
 }
 
 function timestamp() {
