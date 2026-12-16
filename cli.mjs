@@ -34,12 +34,14 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { SKIP_DIRS } from "./docker/lib.mjs";
-import { parseTargetsFile, resultNotes, displayCounts, toCsv, summarizeCloneError } from "./report.mjs";
+import {
+  parseTargetsFile, resultNotes, displayCounts, toCsv, summarizeCloneError,
+  normalizeGithubUrl, summaryLine, pickConcurrency, isRepoMissingError,
+} from "./report.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const REPORTS_DIR = path.join(HERE, "reports");
 const IMAGE = "app-security-score:latest";
-const CONCURRENCY = Math.max(1, Number(process.env.SCORE_CONCURRENCY) || 4);
 
 const DOCKER_HARDENING = [
   "--rm",
@@ -184,7 +186,7 @@ async function copyLocalIntoVolume(localPath, volume, log) {
   }
 }
 
-async function scoreRepo(target, token, log) {
+async function scoreRepo(target, token, log, { cloneUrl, notes } = {}) {
   const local = isLocalTarget(target);
   const label = local ? path.resolve(target) : target;
   const volume = `app-security-score-${randomUUID()}`;
@@ -201,7 +203,7 @@ async function scoreRepo(target, token, log) {
     log(`[stage 1/2] ${local ? "install" : "clone + install"} (no credentials)...`);
     const install = await run(
       "docker",
-      ["run", ...DOCKER_HARDENING, "-v", `${volume}:/work`, IMAGE, "node", "/app/install.mjs", local ? "--local" : label],
+      ["run", ...DOCKER_HARDENING, "-v", `${volume}:/work`, IMAGE, "node", "/app/install.mjs", local ? "--local" : (cloneUrl ?? label)],
       { timeoutMs: 5 * 60_000 }
     );
     if (install.stderr.trim()) log(install.stderr.trim());
@@ -227,7 +229,8 @@ async function scoreRepo(target, token, log) {
       return { repoUrl: label, error: `stage2 produced no output (${why})`, score: null };
     }
     try {
-      return JSON.parse(stdout);
+      const parsed = JSON.parse(stdout);
+      return notes?.length ? { ...parsed, notes: [...notes, ...(parsed.notes ?? [])] } : parsed;
     } catch {
       return { repoUrl: label, error: "stage2 output was not valid JSON", score: null };
     }
@@ -299,6 +302,26 @@ export function extractFileFlag(argv) {
   return { rest, files };
 }
 
+// Cheap, unauthenticated "does this repo exist?" check run on the host before
+// any Docker work: `git ls-remote` talks to the remote but clones nothing and
+// runs no repo code. Host git config/credentials are ignored so the answer
+// matches what the credential-less sandbox would see. Fail-open: only a
+// definite "not found / needs auth" stops a target; TLS, DNS or timeout
+// problems let it through to the sandbox, which has its own CA setup.
+export function precheckRepo(cloneUrl, timeoutMs = 20_000) {
+  return run("git", ["-c", "credential.helper=", "ls-remote", "--quiet", "--", cloneUrl, "HEAD"], {
+    env: { GIT_TERMINAL_PROMPT: "0", GIT_ASKPASS: "true", GIT_CONFIG_GLOBAL: os.devNull, GIT_CONFIG_NOSYSTEM: "1" },
+    timeoutMs,
+  }).then((r) => ({
+    exists: !(r.status !== 0 && !r.error && isRepoMissingError(r.stderr)),
+  }));
+}
+
+function dockerMemBytes() {
+  const r = spawnSync("docker", ["info", "--format", "{{.MemTotal}}"], { encoding: "utf8" });
+  return Number(r.stdout) || 0;
+}
+
 async function main() {
   const argv = process.argv.slice(2);
   const rebuild = argv.includes("--rebuild");
@@ -331,7 +354,6 @@ async function main() {
 
   const token = process.env.SNYK_TOKEN;
   checkPrereqs(token);
-  ensureImage(rebuild);
 
   // Results are kept in input order and the CSV is rewritten after every
   // finished repo, so a crash or Ctrl-C halfway through 40 repos keeps the rest.
@@ -341,23 +363,61 @@ async function main() {
   const writeCsv = () => csvPath && writeFileSync(csvPath, toCsv(results.filter(Boolean)));
 
   let done = 0;
-  await forEachWithConcurrency(targets.map((t, i) => ({ t, i })), CONCURRENCY, async ({ t, i }) => {
-    const lines = [];
-    const log = (msg) => lines.push(msg);
-    let result;
-    try {
-      result = await scoreRepo(t, token, log);
-    } catch (err) {
-      // One bad repo must not abort the rest of a 40-repo batch.
-      result = { repoUrl: t, error: `unexpected error: ${err?.message ?? err}`, score: null };
-    }
-    if (lines.length) console.error(`\n${lines.join("\n")}`);
-    printResult(result);
-    persistReport(result);
+  const finish = (i, result, logLines = []) => {
     results[i] = result;
+    if (batch) {
+      // Quiet mode: exactly one line per repo.
+      console.log(summaryLine(result, { index: ++done, total: targets.length }));
+    } else {
+      if (logLines.length) console.error(`\n${logLines.join("\n")}`);
+      printResult(result);
+    }
+    persistReport(result);
     writeCsv();
-    if (batch) console.error(`[progress] ${++done}/${targets.length} done`);
+  };
+
+  // Phase 1 — availability pre-check, all remote targets at once, before any
+  // Docker work. Missing/private repos are reported immediately; a list that is
+  // entirely bad never builds or starts a container.
+  const plan = targets.map((t, i) => {
+    if (isLocalTarget(t)) return { t, i, local: true };
+    const norm = normalizeGithubUrl(t);
+    return { t, i, cloneUrl: norm?.cloneUrl ?? t, notes: norm?.note ? [norm.note] : [] };
   });
+  const toCheck = plan.filter((p) => !p.local && /^https?:\/\//i.test(p.cloneUrl));
+  const missing = new Set();
+  await forEachWithConcurrency(toCheck, 16, async (p) => {
+    const { exists } = await precheckRepo(p.cloneUrl);
+    if (!exists) {
+      missing.add(p.i);
+      finish(p.i, { repoUrl: p.t, error: "Cannot access repository (not found or private)", score: null });
+    }
+  });
+
+  const queue = plan.filter((p) => !missing.has(p.i));
+  if (queue.length > 0) {
+    ensureImage(rebuild);
+    const concurrency = pickConcurrency({
+      envValue: process.env.SCORE_CONCURRENCY,
+      batch,
+      cpus: os.cpus().length,
+      memBytes: batch ? dockerMemBytes() : 0,
+    });
+    if (batch) console.error(`[batch] ${queue.length} to scan, ${concurrency} at a time`);
+
+    // Phase 2 — scan the rest with a bounded worker pool.
+    await forEachWithConcurrency(queue, concurrency, async (p) => {
+      const lines = [];
+      let result;
+      try {
+        result = await scoreRepo(p.t, token, (msg) => lines.push(msg), { cloneUrl: p.cloneUrl, notes: p.notes });
+      } catch (err) {
+        // One bad repo must not abort the rest of a 40-repo batch.
+        result = { repoUrl: p.t, error: `unexpected error: ${err?.message ?? err}`, score: null };
+      }
+      finish(p.i, result, lines);
+    });
+  }
 
   if (csvPath) console.log(`\nCSV written to ${csvPath}`);
 }

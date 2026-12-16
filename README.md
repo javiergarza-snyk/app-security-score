@@ -120,7 +120,14 @@ https://github.com/<owner-2>/<repo-2>
 node cli.mjs --file hackathon-repos.txt
 ```
 
-Each repo's result is printed as it finishes, and a CSV is written to
+Output is quiet: one line per repo as it finishes, e.g.
+`[3/30] owner/repo  SAST H:0 M:0 L:2 | SCA H:1 M:0 L:0 | score 9.1/10 | note`,
+or `ERROR: ...` for a repo that couldn't be scanned. Repos are first checked
+for availability (no clone, no Docker), so missing or private repos fail
+within a second or two. GitHub URLs like `.../tree/<branch>` are accepted but
+scan the default branch (noted in the output). Concurrency scales with your
+CPUs and Docker memory (max 8); set `SCORE_CONCURRENCY` to override. A CSV is
+written to
 `reports/scores-<timestamp>.csv` (rewritten after every repo, rows in input
 order) with the columns `Repo URL`, `First Party Code results`,
 `dependencies results`, `score`, `notes`. Counts are `H:n M:n L:n` (critical

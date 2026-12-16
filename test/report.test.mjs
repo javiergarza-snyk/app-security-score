@@ -87,3 +87,64 @@ test("summarizeCloneError: not-found/private repos get a clear message", () => {
   assert.match(summarizeCloneError("fatal: unable to access: Could not resolve host"), /^Clone failed: /);
   assert.equal(summarizeCloneError(""), "Clone failed: clone failed");
 });
+
+import {
+  normalizeGithubUrl, shortName, oneLineNotes, summaryLine, pickConcurrency, isRepoMissingError,
+} from "../report.mjs";
+import { precheckRepo } from "../cli.mjs";
+import { parseJsonResult, runJsonAsync } from "../docker/lib.mjs";
+
+test("normalizeGithubUrl: strips /tree/<branch>, .git, trailing slash and notes what was dropped", () => {
+  assert.deepEqual(normalizeGithubUrl("https://github.com/a/b"), { cloneUrl: "https://github.com/a/b", note: undefined });
+  assert.deepEqual(normalizeGithubUrl("https://github.com/a/b.git"), { cloneUrl: "https://github.com/a/b", note: undefined });
+  assert.deepEqual(normalizeGithubUrl("https://github.com/a/b/"), { cloneUrl: "https://github.com/a/b", note: undefined });
+  const n = normalizeGithubUrl("https://github.com/cfireborn/decision-ledger/tree/codex/native-security");
+  assert.equal(n.cloneUrl, "https://github.com/cfireborn/decision-ledger");
+  assert.match(n.note, /\/tree\/codex\/native-security.*default branch/);
+  assert.equal(normalizeGithubUrl("https://gitlab.com/a/b"), null);
+  assert.equal(normalizeGithubUrl("git@github.com:a/b.git"), null);
+  assert.equal(shortName("https://github.com/a/b/tree/x"), "a/b");
+  assert.equal(shortName("/some/local/path"), "/some/local/path");
+});
+
+test("summaryLine: one line with name, SAST, SCA, score; notes appended and truncated", () => {
+  const line = summaryLine({ ...ok, installWarnings: ["x".repeat(300)] }, { index: 3, total: 30 });
+  assert.equal(line.split("\n").length, 1);
+  assert.match(line, /^\[ 3\/30\] a\/b\s+SAST H:0 M:0 L:2 \| SCA H:3 M:3 L:4 \| score 9.8\/10 \| install warning: x+…$/);
+  const err = summaryLine({ repoUrl: "https://github.com/x/y", error: "Cannot access repository (not found or private)" });
+  assert.match(err, /^x\/y\s+ERROR: Cannot access repository/);
+  assert.equal(oneLineNotes(["a", "b\nc"]), "a; b c");
+});
+
+test("pickConcurrency: env override wins; batches scale with cpus/memory, capped at 8; non-batch stays 4", () => {
+  const GiB = 2 ** 30;
+  assert.equal(pickConcurrency({ envValue: "12", batch: true, cpus: 4, memBytes: 4 * GiB }), 12);
+  assert.equal(pickConcurrency({ envValue: undefined, batch: false, cpus: 16, memBytes: 64 * GiB }), 4);
+  assert.equal(pickConcurrency({ envValue: undefined, batch: true, cpus: 16, memBytes: 64 * GiB }), 8);
+  assert.equal(pickConcurrency({ envValue: undefined, batch: true, cpus: 11, memBytes: 7.6 * GiB }), 7);
+  assert.equal(pickConcurrency({ envValue: undefined, batch: true, cpus: 2, memBytes: 1 * GiB }), 2);
+});
+
+test("isRepoMissingError: only definite not-found/auth messages count; TLS/DNS do not", () => {
+  assert.equal(isRepoMissingError("fatal: could not read Username for 'https://github.com': terminal prompts disabled"), true);
+  assert.equal(isRepoMissingError("remote: Repository not found.\nfatal: repository 'https://github.com/a/b/' not found"), true);
+  assert.equal(isRepoMissingError("fatal: unable to access 'https://github.com/a/b/': SSL certificate problem: unable to get local issuer certificate"), false);
+  assert.equal(isRepoMissingError("fatal: unable to access: Could not resolve host: github.com"), false);
+  assert.equal(isRepoMissingError(undefined), false);
+});
+
+test("precheckRepo: fails open when the host is unreachable (not reported as missing)", async () => {
+  const r = await precheckRepo("https://127.0.0.1:1/owner/repo", 10_000);
+  assert.equal(r.exists, true);
+});
+
+test("parseJsonResult / runJsonAsync: same semantics as runJson, including the ok:false envelope", async () => {
+  assert.deepEqual(parseJsonResult('{"ok":false,"error":"nope"}', "", 1), { raw: null, error: "nope" });
+  assert.equal(parseJsonResult("", "", 2).error, "no output (exit 2)");
+  const good = await runJsonAsync("node", ["-e", 'console.log(JSON.stringify({vulnerabilities:[1]}))'], process.cwd());
+  assert.deepEqual(good, { raw: { vulnerabilities: [1] }, error: null });
+  const bad = await runJsonAsync("node", ["-e", "console.log('{\"ok\":false,\"error\":\"x\"}')"], process.cwd());
+  assert.equal(bad.error, "x");
+  const missing = await runJsonAsync("definitely-not-a-command-xyz", [], process.cwd());
+  assert.ok(missing.error);
+});

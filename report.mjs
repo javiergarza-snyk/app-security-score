@@ -45,7 +45,7 @@ export function formatCounts(counts) {
 // didn't run, and install warnings.
 export function resultNotes(result) {
   if (result.error) return [result.error];
-  const notes = [];
+  const notes = [...(result.notes ?? [])];
   if (!result.coverage?.sca) notes.push(`Dependency scan did not run (${result.sca?.error})`);
   if (!result.coverage?.sast) notes.push(`Code scan did not run (${result.sast?.error})`);
   for (const w of result.installWarnings ?? []) notes.push(`install warning: ${w}`);
@@ -88,4 +88,57 @@ export function summarizeCloneError(stderr) {
     return `Cannot access repository (not found or private): ${msg}`;
   }
   return `Clone failed: ${msg}`;
+}
+
+// GitHub "web" URLs (…/tree/<branch>, …/blob/…, …/issues, trailing slash, .git)
+// aren't cloneable as written. Reduce them to https://github.com/<owner>/<repo>.
+// Returns null for anything that isn't a github.com https URL, else
+// { cloneUrl, note } where note is set only if something was dropped.
+export function normalizeGithubUrl(target) {
+  const m = /^https?:\/\/(?:www\.)?github\.com\/([\w.-]+)\/([\w.-]+?)(?:\.git)?(\/.*)?$/i.exec(target.trim());
+  if (!m) return null;
+  const [, owner, repo, extra] = m;
+  const cloneUrl = `https://github.com/${owner}/${repo}`;
+  const dropped = (extra ?? "").replace(/\/+$/, "");
+  return { cloneUrl, note: dropped ? `URL path "${dropped}" ignored; scanned the default branch` : undefined };
+}
+
+// Short display name for the one-line summary: github URLs become owner/repo.
+export function shortName(target) {
+  const n = normalizeGithubUrl(target);
+  return n ? n.cloneUrl.replace("https://github.com/", "") : target;
+}
+
+// Collapse a list of notes into one line of at most `max` characters.
+export function oneLineNotes(notes, max = 110) {
+  const line = notes.join("; ").replace(/\s+/g, " ").trim();
+  return line.length > max ? `${line.slice(0, max - 1)}…` : line;
+}
+
+// The quiet (--file) per-repo line: name, SAST, SCA, score, and any notes.
+export function summaryLine(result, { index, total } = {}) {
+  const prefix = index != null ? `[${String(index).padStart(String(total).length)}/${total}] ` : "";
+  const name = shortName(result.repoUrl ?? "").padEnd(40);
+  if (result.error) return `${prefix}${name} ERROR: ${oneLineNotes([result.error], 140)}`;
+  const notes = oneLineNotes(resultNotes(result));
+  return `${prefix}${name} SAST ${formatCounts(result.sast?.counts)} | SCA ${formatCounts(result.sca?.counts)} | score ${result.score}/10${notes ? ` | ${notes}` : ""}`;
+}
+
+// Decides how many targets to scan at once. Honors SCORE_CONCURRENCY; otherwise
+// 4 for small runs, and for batches roughly one slot per CPU and per GiB of the
+// Docker VM's memory (each slot runs install + scan containers), capped at 8.
+export function pickConcurrency({ envValue, batch, cpus, memBytes }) {
+  const forced = Number(envValue);
+  if (forced >= 1) return Math.floor(forced);
+  if (!batch) return 4;
+  const byMem = memBytes ? Math.floor(memBytes / 2 ** 30) : 4;
+  return Math.max(2, Math.min(8, cpus || 4, byMem));
+}
+
+// A target has definitively no public repo only when git says so; any other
+// failure (TLS, DNS, timeout) must NOT be treated as "not found".
+export function isRepoMissingError(stderr) {
+  return /repository .* not found|could not read Username|terminal prompts disabled|Authentication failed|returned error: 40[134]/i.test(
+    stderr ?? ""
+  );
 }
