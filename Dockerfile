@@ -1,26 +1,28 @@
 # Ephemeral scan sandbox: clones + builds + scans an untrusted public repo
 # entirely inside this container. No host paths are ever bind-mounted in —
 # only an anonymous, per-run Docker volume is shared between the two stages.
-FROM node:22-alpine
+# Debian (glibc), not Alpine (musl): many Python packages (e.g. lancedb) only
+# publish manylinux wheels, which can't be installed on musl.
+FROM node:22-bookworm-slim
 
-# Alpine's apk fetches over https by default; switch to http so package
-# installs don't need a trusted cert yet (integrity is still enforced via
-# apk's own package signing, same trust model Debian's apt uses over http).
-RUN sed -i 's/https:/http:/' /etc/apk/repositories \
-    && apk add --no-cache \
+# Fetch packages over http so installs don't need a trusted cert yet (integrity is
+# still enforced via apt's own package signing).
+RUN sed -i 's#https://#http://#g' /etc/apt/sources.list.d/* /etc/apt/sources.list 2>/dev/null || true \
+    && apt-get update \
+    && apt-get install -y --no-install-recommends \
       git \
       python3 \
       python3-dev \
-      py3-pip \
-      build-base \
-      linux-headers \
-      ca-certificates
+      python3-pip \
+      python3-venv \
+      build-essential \
+      ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
 
 # Trust any corporate root CA dropped in docker/certs/ (see docker/certs/README.md).
 # Lets the build survive TLS-inspecting proxies (e.g. Zscaler) without baking a
-# specific corporate cert into the portable Dockerfile itself. Alpine's
-# update-ca-certificates only picks up certs directly in this directory, not
-# subdirectories, so copy flat (unlike Debian's .../extra/ convention).
+# specific corporate cert into the portable Dockerfile itself. Debian's
+# update-ca-certificates picks up .crt files in this directory.
 COPY docker/certs/ /usr/local/share/ca-certificates/
 RUN update-ca-certificates || true
 ENV NODE_EXTRA_CA_CERTS=/etc/ssl/certs/ca-certificates.crt \
