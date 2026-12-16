@@ -2,7 +2,7 @@
 // Runs INSIDE the sandbox container only.
 
 import { spawnSync } from "node:child_process";
-import { existsSync, readdirSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
 import path from "node:path";
 
 export const SKIP_DIRS = new Set(["node_modules", ".git", ".venv", "venv", "dist", "build", "vendor"]);
@@ -77,6 +77,35 @@ export function installNpmDeps(repoDir, log) {
   return warnings;
 }
 
+// Plain requirement specifiers from a requirements.txt (skips comments, blank
+// lines and pip options such as -r / -e / --index-url).
+export function readRequirementLines(file) {
+  let text;
+  try {
+    text = readFileSync(file, "utf8");
+  } catch {
+    return [];
+  }
+  return text
+    .split("\n")
+    .map((l) => l.replace(/\s+#.*$/, "").trim())
+    .filter((l) => l && !l.startsWith("#") && !l.startsWith("-"));
+}
+
+// pip's stderr ends with "[notice]" upgrade chatter; report the ERROR lines instead.
+export function pipErrorSummary(stderr) {
+  const lines = (stderr ?? "").split("\n").map((l) => l.trim()).filter(Boolean);
+  const errors = lines.filter((l) => /^ERROR:/i.test(l));
+  const pick = errors.length ? errors : lines.filter((l) => !l.startsWith("[notice]"));
+  return pick.slice(-2).join(" ") || "pip install failed";
+}
+
+// True when `uv sync` failed only because a package has no wheel/sdist for the
+// current (sandbox) platform — an environment limitation, not a repo problem.
+export function isUvPlatformWheelError(stderr) {
+  return /doesn't have a source distribution or wheel for the current platform/i.test(stderr ?? "");
+}
+
 // Install Python deps (requirements.txt into a disposable venv, or uv/poetry projects).
 export function installPythonDeps(repoDir, log) {
   const warnings = [];
@@ -90,10 +119,24 @@ export function installPythonDeps(repoDir, log) {
       continue;
     }
     const pip = path.join(venv, "bin", "pip");
-    const res = spawnSync(pip, ["install", "-r", "requirements.txt"], { cwd: dir, encoding: "utf8", timeout: 180_000 });
+    const pipArgs = ["install", "--disable-pip-version-check", "--no-input"];
+    const res = spawnSync(pip, [...pipArgs, "-r", "requirements.txt"], { cwd: dir, encoding: "utf8", timeout: 180_000 });
     if (res.status !== 0) {
-      const msg = (res.stderr || res.error?.message || "pip install failed").trim().split("\n").slice(-3).join(" ");
-      warnings.push(`pip[${path.relative(repoDir, dir) || "."}]: ${msg}`);
+      const rel = path.relative(repoDir, dir) || ".";
+      // pip installs atomically: one package with no wheel for this (Linux/musl)
+      // sandbox leaves *everything* uninstalled. Retry requirement-by-requirement
+      // so the rest still get installed for Snyk to resolve.
+      const failed = [];
+      for (const req of readRequirementLines(path.join(dir, "requirements.txt"))) {
+        const one = spawnSync(pip, [...pipArgs, req], { cwd: dir, encoding: "utf8", timeout: 180_000 });
+        if (one.status !== 0) failed.push(req);
+      }
+      const detail = pipErrorSummary(res.stderr || res.error?.message);
+      warnings.push(
+        failed.length
+          ? `pip[${rel}]: could not install ${failed.join(", ")} (${detail}); the rest were installed individually`
+          : `pip[${rel}]: ${detail}`,
+      );
     }
   }
 
@@ -107,8 +150,16 @@ export function installPythonDeps(repoDir, log) {
       res = spawnSync("uv", ["sync"], { cwd: dir, encoding: "utf8", timeout: 180_000 });
     }
     if (res.status !== 0) {
-      const msg = (res.stderr || res.error?.message || "uv sync failed").trim().split("\n").slice(-3).join(" ");
-      warnings.push(`uv[${path.relative(repoDir, dir) || "."}]: ${msg}`);
+      const rel = path.relative(repoDir, dir) || ".";
+      if (isUvPlatformWheelError(res.stderr) && existsSync(path.join(dir, "uv.lock"))) {
+        // The sandbox is Linux/musl; some packages only ship manylinux/macOS/Windows
+        // wheels, so they can't be *installed* here. Snyk SCA reads uv.lock, which
+        // resolves for all platforms, so the scan is unaffected — not a real warning.
+        log(`[deps] uv sync skipped in ${rel}: a dependency has no wheel for this sandbox platform; scanning uv.lock instead`);
+      } else {
+        const msg = (res.stderr || res.error?.message || "uv sync failed").trim().split("\n").slice(-3).join(" ");
+        warnings.push(`uv[${rel}]: ${msg}`);
+      }
     }
   }
 
