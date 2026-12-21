@@ -78,6 +78,12 @@ export function toCsv(results) {
   return [CSV_HEADER, ...results.map(resultToCsvRow)].map((row) => row.map(csvCell).join(",")).join("\n") + "\n";
 }
 
+// --brief CSV: repo and score only; failed repos get ERROR, like the screen.
+export function toBriefCsv(results) {
+  const rows = results.map((r) => [neutralizeFormula(r.repoUrl ?? ""), r.error ? "ERROR" : (r.score ?? "")]);
+  return [["repo", "score"], ...rows].map((row) => row.map(csvCell).join(",")).join("\n") + "\n";
+}
+
 // Boil git's clone stderr down to the useful line, e.g.
 // "fatal: repository 'https://github.com/x/y/' not found".
 export function summarizeCloneError(stderr) {
@@ -116,10 +122,12 @@ export function oneLineNotes(notes, max = 110) {
 }
 
 // The quiet (--file) per-repo line: name, SAST, SCA, score, and any notes.
-export function summaryLine(result, { index, total } = {}) {
+export function summaryLine(result, { index, total, brief = false } = {}) {
   const prefix = index != null ? `[${String(index).padStart(String(total).length)}/${total}] ` : "";
   const name = shortName(result.repoUrl ?? "").padEnd(40);
-  if (result.error) return `${prefix}${name} ERROR: ${oneLineNotes([result.error], 140)}`;
+  // --brief: just name and score; details stay in the CSV.
+  if (brief) return `${prefix}${name} ${result.error ? "ERROR" : result.score}`;
+  if (result.error) return `${prefix}${name} ERROR: ${oneLineNotes([result.error], 100)}`;
   const notes = oneLineNotes(resultNotes(result));
   return `${prefix}${name} SAST ${formatCounts(result.sast?.counts)} | SCA ${formatCounts(result.sca?.counts)} | score ${result.score}/10${notes ? ` | ${notes}` : ""}`;
 }
