@@ -4,7 +4,7 @@ import { mkdtempSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import {
-  parseTargets, parseTargetsFile, toCsv, resultToCsvRow, resultNotes, csvCell, summarizeCloneError, CSV_HEADER,
+  parseTargets, parseTargetsFile, toCsv, toBriefCsv, resultToCsvRow, resultNotes, csvCell, summarizeCloneError, CSV_HEADER,
 } from "../report.mjs";
 import { extractFileFlag } from "../cli.mjs";
 
@@ -147,4 +147,21 @@ test("parseJsonResult / runJsonAsync: same semantics as runJson, including the o
   assert.equal(bad.error, "x");
   const missing = await runJsonAsync("definitely-not-a-command-xyz", [], process.cwd());
   assert.ok(missing.error);
+});
+
+test("summaryLine truncates long errors on screen; the CSV keeps the full text", () => {
+  const long = "boom ".repeat(100);
+  const line = summaryLine({ repoUrl: "https://github.com/x/y", error: long });
+  assert.ok(line.length < 180 && line.endsWith("…"));
+  assert.ok(toCsv([{ repoUrl: "https://github.com/x/y", error: long, score: null }]).includes(long.trim()));
+});
+
+test("summaryLine brief: only name and score; errors show just ERROR", () => {
+  assert.match(summaryLine(ok, { index: 1, total: 6, brief: true }), /^\[1\/6\] a\/b\s+9.8$/);
+  assert.match(summaryLine({ repoUrl: "https://github.com/x/y", error: "long" }, { brief: true }), /^x\/y\s+ERROR$/);
+});
+
+test("toBriefCsv: repo,score only; failures are ERROR", () => {
+  const csv = toBriefCsv([ok, { repoUrl: "https://github.com/x/y", error: "boom, bad", score: null }]);
+  assert.equal(csv, "repo,score\nhttps://github.com/a/b,9.8\nhttps://github.com/x/y,ERROR\n");
 });

@@ -3,6 +3,24 @@
 All notable changes to this project are documented in this file.
 Versioning follows `major.minor` (semver-style, patch omitted for this project's size).
 
+## [1.12.0] - Unreleased
+
+### Changed
+- `--file` output lines (and `[n/N]` numbering) now follow the order of the input
+  file, not scan-finish order; a finished repo waits for the ones before it. CSVs
+  were already in input order.
+
+### Added
+- `--brief`: with `--file`, each line shows only `[n/N] owner/repo score`
+  (`ERROR` for failures). Also writes `reports/scores-<timestamp>-brief.csv`
+  (`repo,score`) next to the full CSV, which is still written.
+
+### Changed
+- `--file` runs open with `Scanning N repos. This may take a few minutes.` and
+  then print only one `[n/N] owner/repo ... score` line per repo. The 30s
+  `[running] …` heartbeat and the `[batch]` line are gone. Long error messages
+  are truncated on screen (100 chars); the CSV keeps the full text.
+
 ## [1.10.0] - Unreleased
 
 ### Added

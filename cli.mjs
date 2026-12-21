@@ -25,6 +25,7 @@
 //   SNYK_TOKEN=xxxx node cli.mjs <repo-url|local-path> [<repo-url|local-path> ...]
 //   SNYK_TOKEN=xxxx node cli.mjs --rebuild <repo-url>   # force image rebuild
 //   SNYK_TOKEN=xxxx node cli.mjs --force <repo-url>     # ignore the scan cache
+//   SNYK_TOKEN=xxxx node cli.mjs --brief --file repos.txt  # only repo name + score per line
 // Repos already scanned at the same commit are skipped (reports/scan-cache.json).
 //   SNYK_TOKEN=xxxx node cli.mjs --file repos.txt       # one target per line; also
 //                                                       # writes reports/scores-<time>.csv
@@ -37,7 +38,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { SKIP_DIRS } from "./docker/lib.mjs";
 import {
-  parseTargetsFile, resultNotes, displayCounts, toCsv, summarizeCloneError,
+  parseTargetsFile, resultNotes, displayCounts, toCsv, toBriefCsv, summarizeCloneError,
   normalizeGithubUrl, shortName, summaryLine, pickConcurrency, isRepoMissingError,
 } from "./report.mjs";
 import { loadCache, saveCache, remember, lookup, isCacheable, makeEntry, cachedNote } from "./cache.mjs";
@@ -333,9 +334,10 @@ async function main() {
   const argv = process.argv.slice(2);
   const rebuild = argv.includes("--rebuild");
   const force = argv.includes("--force");
+  const brief = argv.includes("--brief");
   let parsed;
   try {
-    parsed = extractFileFlag(argv.filter((a) => a !== "--rebuild" && a !== "--force"));
+    parsed = extractFileFlag(argv.filter((a) => a !== "--rebuild" && a !== "--force" && a !== "--brief"));
   } catch (err) {
     fail(err.message);
   }
@@ -356,31 +358,45 @@ async function main() {
     fail(
       batch
         ? `no repos found in ${parsed.files.join(", ")} (one URL or path per line; # for comments)`
-        : "usage: node cli.mjs [--rebuild] [--force] [--file <file>] <repo-url|local-path> [<repo-url|local-path> ...]"
+        : "usage: node cli.mjs [--rebuild] [--force] [--brief] [--file <file>] <repo-url|local-path> [<repo-url|local-path> ...]"
     );
   }
 
   const token = process.env.SNYK_TOKEN;
   checkPrereqs(token);
+  if (batch) {
+    console.log(`Scanning ${targets.length} repo${targets.length === 1 ? "" : "s"}. This may take a few minutes.\n`);
+  }
 
   // Results are kept in input order and the CSV is rewritten after every
   // finished repo, so a crash or Ctrl-C halfway through 40 repos keeps the rest.
   const results = new Array(targets.length);
   const csvPath = batch ? path.join(REPORTS_DIR, `scores-${timestamp()}.csv`) : null;
   if (csvPath) mkdirSync(REPORTS_DIR, { recursive: true });
-  const writeCsv = () => csvPath && writeFileSync(csvPath, toCsv(results.filter(Boolean)));
+  const briefCsvPath = brief && csvPath ? csvPath.replace(/\.csv$/, "-brief.csv") : null;
+  const writeCsv = () => {
+    if (!csvPath) return;
+    writeFileSync(csvPath, toCsv(results.filter(Boolean)));
+    if (briefCsvPath) writeFileSync(briefCsvPath, toBriefCsv(results.filter(Boolean)));
+  };
 
   mkdirSync(REPORTS_DIR, { recursive: true });
   const cache = loadCache(CACHE_FILE);
   const maxAgeDays = Number(process.env.SCORE_CACHE_MAX_AGE_DAYS) || undefined;
   const byIndex = new Map();
 
-  let done = 0;
+  // Batch lines are printed in input-file order, not finish order: a finished
+  // repo waits in `pending` until every repo before it has been printed.
+  const pending = new Map();
+  let nextToPrint = 0;
   const finish = (i, result, logLines = []) => {
     results[i] = result;
     if (batch) {
-      // Quiet mode: exactly one line per repo.
-      console.log(summaryLine(result, { index: ++done, total: targets.length }));
+      pending.set(i, summaryLine(result, { index: i + 1, total: targets.length, brief }));
+      while (pending.has(nextToPrint)) {
+        console.log(pending.get(nextToPrint));
+        pending.delete(nextToPrint++);
+      }
     } else {
       if (logLines.length) console.error(`\n${logLines.join("\n")}`);
       printResult(result);
@@ -443,35 +459,19 @@ async function main() {
       cpus: os.cpus().length,
       memBytes: batch ? dockerMemBytes() : 0,
     });
-    if (batch) console.error(`[batch] ${queue.length} to scan, ${concurrency} at a time`);
-
-    // Quiet mode prints a line only when a repo finishes, so a long scan would
-    // look like a hang. Show what is still running every 30s.
-    const inFlight = new Map();
-    const heartbeat = batch
-      ? setInterval(() => {
-          const now = Date.now();
-          const list = [...inFlight].map(([name, t0]) => `${name} (${Math.round((now - t0) / 1000)}s)`);
-          if (list.length) console.error(`[running] ${list.length} in progress: ${list.join(", ")}`);
-        }, 30_000)
-      : null;
 
     // Phase 2 — scan the rest with a bounded worker pool.
     await forEachWithConcurrency(queue, concurrency, async (p) => {
       const lines = [];
       let result;
-      inFlight.set(shortName(p.t), Date.now());
       try {
         result = await scoreRepo(p.t, token, (msg) => lines.push(msg), { cloneUrl: p.cloneUrl, notes: p.notes });
       } catch (err) {
         // One bad repo must not abort the rest of a 40-repo batch.
         result = { repoUrl: p.t, error: `unexpected error: ${err?.message ?? err}`, score: null };
-      } finally {
-        inFlight.delete(shortName(p.t));
       }
       finish(p.i, result, lines);
     });
-    if (heartbeat) clearInterval(heartbeat);
   }
 
   if (batch || targets.length > 1) {
@@ -484,6 +484,7 @@ async function main() {
     );
   }
   if (csvPath) console.log(`CSV written to ${csvPath}`);
+  if (briefCsvPath) console.log(`Brief CSV written to ${briefCsvPath}`);
 }
 
 function timestamp() {
