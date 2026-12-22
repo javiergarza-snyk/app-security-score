@@ -39,8 +39,9 @@ import { fileURLToPath } from "node:url";
 import { SKIP_DIRS } from "./docker/lib.mjs";
 import {
   parseTargetsFile, resultNotes, displayCounts, toCsv, toBriefCsv, summarizeCloneError,
-  normalizeGithubUrl, shortName, summaryLine, pickConcurrency, isRepoMissingError,
+  normalizeGithubUrl, shortName, summaryLine, resultStatus, pickConcurrency, isRepoMissingError,
 } from "./report.mjs";
+import { createLiveTable } from "./live.mjs";
 import { loadCache, saveCache, remember, lookup, isCacheable, makeEntry, cachedNote } from "./cache.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -389,9 +390,22 @@ async function main() {
   // repo waits in `pending` until every repo before it has been printed.
   const pending = new Map();
   let nextToPrint = 0;
+  // On a terminal, show every repo up front and update each row in place.
+  // Piped output, or a list taller than the screen, keeps plain ordered lines.
+  const live =
+    batch && process.stdout.isTTY && targets.length + 4 < (process.stdout.rows || 0)
+      ? createLiveTable({
+          labels: targets.map(
+            (t, i) => `[${String(i + 1).padStart(String(targets.length).length)}/${targets.length}] ${shortName(t).padEnd(40)}`
+          ),
+        })
+      : null;
+  live?.start();
   const finish = (i, result, logLines = []) => {
     results[i] = result;
-    if (batch) {
+    if (live) {
+      live.setDone(i, resultStatus(result, { brief }));
+    } else if (batch) {
       pending.set(i, summaryLine(result, { index: i + 1, total: targets.length, brief }));
       while (pending.has(nextToPrint)) {
         console.log(pending.get(nextToPrint));
@@ -452,7 +466,8 @@ async function main() {
 
   const queue = plan.filter((p) => !settled.has(p.i));
   if (queue.length > 0) {
-    ensureImage(rebuild);
+    if (live) live.around(() => ensureImage(rebuild));
+    else ensureImage(rebuild);
     const concurrency = pickConcurrency({
       envValue: process.env.SCORE_CONCURRENCY,
       batch,
@@ -464,6 +479,7 @@ async function main() {
     await forEachWithConcurrency(queue, concurrency, async (p) => {
       const lines = [];
       let result;
+      live?.setRunning(p.i);
       try {
         result = await scoreRepo(p.t, token, (msg) => lines.push(msg), { cloneUrl: p.cloneUrl, notes: p.notes });
       } catch (err) {
@@ -474,6 +490,7 @@ async function main() {
     });
   }
 
+  live?.stop();
   if (batch || targets.length > 1) {
     const cachedCount = plan.filter((p) => p.cached).length;
     const failed = results.filter((r) => r?.error).length;
