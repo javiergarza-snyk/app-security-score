@@ -3,6 +3,15 @@
 All notable changes to this project are documented in this file.
 Versioning follows `major.minor` (semver-style, patch omitted for this project's size).
 
+## [1.13.0] - Unreleased
+
+### Added
+- Live progress table for `--file` on an interactive terminal: every repo is
+  listed up front as `queued`, shown as an animated `running...` while it is
+  scanned, and the row is replaced in place by its result. Piped/redirected
+  output (and lists taller than the terminal) keep the plain one-line-per-repo
+  format in input order.
+
 ## [1.12.0] - Unreleased
 
 ### Changed

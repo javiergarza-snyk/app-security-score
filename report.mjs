@@ -121,15 +121,19 @@ export function oneLineNotes(notes, max = 110) {
   return line.length > max ? `${line.slice(0, max - 1)}…` : line;
 }
 
-// The quiet (--file) per-repo line: name, SAST, SCA, score, and any notes.
+// The result half of a --file line (everything after the repo name).
+export function resultStatus(result, { brief = false } = {}) {
+  if (brief) return result.error ? "ERROR" : String(result.score);
+  if (result.error) return `ERROR: ${oneLineNotes([result.error], 100)}`;
+  const notes = oneLineNotes(resultNotes(result));
+  return `SAST ${formatCounts(result.sast?.counts)} | SCA ${formatCounts(result.sca?.counts)} | score ${result.score}/10${notes ? ` | ${notes}` : ""}`;
+}
+
+// The quiet (--file) per-repo line: [n/N], name, then the result.
 export function summaryLine(result, { index, total, brief = false } = {}) {
   const prefix = index != null ? `[${String(index).padStart(String(total).length)}/${total}] ` : "";
   const name = shortName(result.repoUrl ?? "").padEnd(40);
-  // --brief: just name and score; details stay in the CSV.
-  if (brief) return `${prefix}${name} ${result.error ? "ERROR" : result.score}`;
-  if (result.error) return `${prefix}${name} ERROR: ${oneLineNotes([result.error], 100)}`;
-  const notes = oneLineNotes(resultNotes(result));
-  return `${prefix}${name} SAST ${formatCounts(result.sast?.counts)} | SCA ${formatCounts(result.sca?.counts)} | score ${result.score}/10${notes ? ` | ${notes}` : ""}`;
+  return `${prefix}${name} ${resultStatus(result, { brief })}`;
 }
 
 // Decides how many targets to scan at once. Honors SCORE_CONCURRENCY; otherwise
