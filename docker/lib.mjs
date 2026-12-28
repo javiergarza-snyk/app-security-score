@@ -2,10 +2,12 @@
 // Runs INSIDE the sandbox container only.
 
 import { spawn, spawnSync } from "node:child_process";
-import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync } from "node:fs";
 import path from "node:path";
 
-export const SKIP_DIRS = new Set(["node_modules", ".git", ".venv", "venv", "dist", "build", "vendor"]);
+// ".snyk-venv" is where older versions put the pip virtualenv *inside* the repo;
+// it is skipped so a leftover one can never be scanned as first-party code.
+export const SKIP_DIRS = new Set(["node_modules", ".git", ".venv", "venv", "dist", "build", "vendor", ".snyk-venv"]);
 
 function walkFor(root, matcher, depth) {
   const found = [];
@@ -52,27 +54,85 @@ export function findPoetryProjectDirs(root, depth = 4) {
   );
 }
 
+// The install commands to try, in order, for one npm/yarn/pnpm project. The
+// first is the strict, reproducible install; the fallbacks relax peer-dependency
+// and engine checks and skip lifecycle scripts, because snyk only needs the
+// dependency tree on disk, not a working build.
+export function npmInstallAttempts({ hasLock, hasYarnLock, hasPnpmLock, usesWorkspaceProtocol }) {
+  // npm cannot resolve "workspace:*" dependencies (EUNSUPPORTEDPROTOCOL); pnpm and
+  // yarn can, so a project that uses them is installed with pnpm even without a lockfile.
+  if (usesWorkspaceProtocol && !hasYarnLock) {
+    return [
+      ["pnpm", ["install", "--silent", "--no-frozen-lockfile"]],
+      ["pnpm", ["install", "--silent", "--no-frozen-lockfile", "--ignore-scripts"]],
+    ];
+  }
+  if (hasYarnLock) {
+    return [
+      ["yarn", ["install", "--silent"]],
+      ["yarn", ["install", "--silent", "--ignore-engines", "--ignore-scripts"]],
+    ];
+  }
+  if (hasPnpmLock) {
+    return [
+      ["pnpm", ["install", "--silent"]],
+      ["pnpm", ["install", "--silent", "--no-frozen-lockfile", "--ignore-scripts"]],
+    ];
+  }
+  return [
+    hasLock ? ["npm", ["ci", "--no-audit", "--no-fund"]] : ["npm", ["install", "--no-audit", "--no-fund"]],
+    ["npm", ["install", "--no-audit", "--no-fund", "--legacy-peer-deps", "--ignore-scripts"]],
+  ];
+}
+
+// What a package.json says about monorepo workspaces:
+//   isWorkspaceRoot       - pnpm-workspace.yaml, or a "workspaces" field (npm/yarn)
+//   usesWorkspaceProtocol - any dependency is "workspace:..." (needs pnpm/yarn)
+export function workspaceInfo(dir) {
+  let pkg = {};
+  try {
+    pkg = JSON.parse(readFileSync(path.join(dir, "package.json"), "utf8"));
+  } catch {
+    // unreadable / invalid package.json: treat as a plain project
+  }
+  const deps = { ...pkg.dependencies, ...pkg.devDependencies, ...pkg.optionalDependencies, ...pkg.peerDependencies };
+  return {
+    isWorkspaceRoot: existsSync(path.join(dir, "pnpm-workspace.yaml")) || Boolean(pkg.workspaces),
+    usesWorkspaceProtocol: Object.values(deps).some((v) => typeof v === "string" && v.startsWith("workspace:")),
+  };
+}
+
 // Install npm/yarn/pnpm deps so `snyk test` can resolve a dependency tree.
+// A monorepo is installed once from its workspace root (which installs every
+// member); members under a root that installed cleanly are not installed again
+// on their own, where their sibling/workspace dependencies would not resolve.
 export function installNpmDeps(repoDir, log) {
   const dirs = findNpmManifestDirs(repoDir);
   const warnings = [];
+  const installedRoots = [];
   for (const dir of dirs) {
-    const hasLock = existsSync(path.join(dir, "package-lock.json"));
-    const hasYarnLock = existsSync(path.join(dir, "yarn.lock"));
-    const hasPnpmLock = existsSync(path.join(dir, "pnpm-lock.yaml"));
-    const [cmd, args] = hasYarnLock
-      ? ["yarn", ["install", "--silent"]]
-      : hasPnpmLock
-        ? ["pnpm", ["install", "--silent"]]
-        : hasLock
-          ? ["npm", ["ci", "--no-audit", "--no-fund"]]
-          : ["npm", ["install", "--no-audit", "--no-fund"]];
-    log(`[deps] ${cmd} ${args.join(" ")} in ${path.relative(repoDir, dir) || "."}`);
-    const res = spawnSync(cmd, args, { cwd: dir, encoding: "utf8", timeout: 180_000 });
-    if (res.status !== 0) {
-      const msg = (res.stderr || res.error?.message || "install failed").trim().split("\n").slice(-3).join(" ");
-      warnings.push(`npm[${path.relative(repoDir, dir) || "."}]: ${msg}`);
+    if (installedRoots.some((root) => dir !== root && dir.startsWith(root + path.sep))) continue;
+    const ws = workspaceInfo(dir);
+    const attempts = npmInstallAttempts({
+      hasLock: existsSync(path.join(dir, "package-lock.json")),
+      hasYarnLock: existsSync(path.join(dir, "yarn.lock")),
+      hasPnpmLock: existsSync(path.join(dir, "pnpm-lock.yaml")),
+      usesWorkspaceProtocol: ws.usesWorkspaceProtocol,
+    });
+    const rel = path.relative(repoDir, dir) || ".";
+    let lastMsg = "";
+    let ok = false;
+    for (const [i, [cmd, args]] of attempts.entries()) {
+      log(`[deps] ${cmd} ${args.join(" ")} in ${rel}${i ? " (fallback)" : ""}`);
+      const res = spawnSync(cmd, args, { cwd: dir, encoding: "utf8", timeout: 180_000 });
+      if (res.status === 0) {
+        ok = true;
+        break;
+      }
+      lastMsg = (res.stderr || res.error?.message || "install failed").trim().split("\n").slice(-3).join(" ");
     }
+    if (ok && ws.isWorkspaceRoot) installedRoots.push(dir);
+    if (!ok) warnings.push(`npm[${rel}]: ${lastMsg}`);
   }
   return warnings;
 }
@@ -106,35 +166,160 @@ export function isUvPlatformWheelError(stderr) {
   return /doesn't have a source distribution or wheel for the current platform/i.test(stderr ?? "");
 }
 
+// ---- Python environment helpers -------------------------------------------
+
+// Debian bookworm's system python.
+export const SYSTEM_PYTHON = "3.11";
+const PYTHON_CANDIDATES = ["3.9", "3.10", "3.11", "3.12", "3.13"];
+
+const verParts = (v) => v.split(".").map(Number);
+function cmpVer(a, b) {
+  const [x, y] = [verParts(a), verParts(b)];
+  return (x[0] - y[0]) || ((x[1] ?? 0) - (y[1] ?? 0));
+}
+
+// ">=3.7,<3.11" / "~=3.10" / "^3.9" -> [{op, ver}]
+export function parseRequiresPython(spec) {
+  const out = [];
+  for (const part of String(spec ?? "").split(",").map((p) => p.trim()).filter(Boolean)) {
+    const m = /^(>=|<=|==|!=|~=|>|<|\^)?\s*(\d+)\.(\d+)(?:\.[\w*]+)?/.exec(part);
+    if (m) out.push({ op: m[1] ?? "==", ver: `${m[2]}.${m[3]}` });
+  }
+  return out;
+}
+
+function satisfies(candidate, constraints) {
+  return constraints.every(({ op, ver }) => {
+    const c = cmpVer(candidate, ver);
+    switch (op) {
+      case ">=": return c >= 0;
+      case ">": return c > 0;
+      case "<=": return c <= 0;
+      case "<": return c < 0;
+      case "!=": return c !== 0;
+      case "~=": case "^": return c >= 0 && cmpVer(candidate, `${verParts(ver)[0]}.99`) <= 0;
+      default: return c === 0;
+    }
+  });
+}
+
+// Which interpreter a project needs: null = the system python is fine, else a
+// "3.x" for `uv venv --python`. `pinned` ("3.10" / "3.10.4") wins over a range.
+export function pickPythonVersion({ requiresPython, pinned } = {}) {
+  if (pinned) {
+    const m = /(\d+)\.(\d+)/.exec(pinned);
+    if (m) {
+      const v = `${m[1]}.${m[2]}`;
+      return v === SYSTEM_PYTHON ? null : v;
+    }
+  }
+  const constraints = parseRequiresPython(requiresPython);
+  if (!constraints.length) return null;
+  if (satisfies(SYSTEM_PYTHON, constraints)) return null;
+  return PYTHON_CANDIDATES.find((c) => satisfies(c, constraints)) ?? null;
+}
+
+// Reads .python-version, runtime.txt (python-3.10.4) and pyproject requires-python.
+export function detectPythonRequirement(dir) {
+  const read = (f) => {
+    try { return readFileSync(path.join(dir, f), "utf8"); } catch { return ""; }
+  };
+  const pinned = /(\d+\.\d+(?:\.\d+)?)/.exec(read(".python-version"))?.[1] ?? /python-(\d+\.\d+(?:\.\d+)?)/.exec(read("runtime.txt"))?.[1];
+  const requiresPython = /requires-python\s*=\s*["']([^"']+)["']/.exec(read("pyproject.toml"))?.[1];
+  return { pinned, requiresPython };
+}
+
+// Where the virtualenv for one requirements.txt directory lives. It is created
+// OUTSIDE the repo checkout (in the shared /work volume) so `snyk code test`
+// never walks thousands of third-party files and reports them as first-party
+// findings.
+export function venvPathFor(repoDir, dir, workDir = process.env.WORK_DIR ?? "/work") {
+  const rel = path.relative(repoDir, dir) || ".";
+  const slug = rel === "." ? "root" : rel.replace(/[\\/]+/g, "__");
+  return path.join(workDir, "venvs", slug);
+}
+
+// pip hides every release whose Requires-Python excludes the venv's interpreter, so a
+// pin for a newer release surfaces as "No matching distribution found" / "from versions: none".
+export function isPythonVersionError(stderr) {
+  return /No matching distribution found|Could not find a version that satisfies the requirement|Requires-Python|requires a different Python/i.test(stderr ?? "");
+}
+
+// Interpreters newer than the one just tried, oldest first (3.11 -> 3.12, 3.13).
+export function newerPythonVersions(tried) {
+  const base = tried ?? SYSTEM_PYTHON;
+  return PYTHON_CANDIDATES.filter((c) => cmpVer(c, base) > 0);
+}
+
+function pipErrorTail(res) {
+  return pipErrorSummary(res.stderr || res.error?.message);
+}
+
 // Install Python deps (requirements.txt into a disposable venv, or uv/poetry projects).
-export function installPythonDeps(repoDir, log) {
+// `ctx.pythonEnvs` (optional array) receives { dir, venv } for every requirements.txt
+// project whose venv was created, so the scan stage can point snyk at it.
+export function installPythonDeps(repoDir, log, ctx = {}) {
   const warnings = [];
+  const hasUv = spawnSync("uv", ["--version"], { encoding: "utf8" }).status === 0;
+  // A venv's python is a symlink to the interpreter uv downloaded. By default that lives
+  // in the install container's home, which is gone when the scan container starts, so the
+  // venv's python is dangling there and `snyk test --command=<venv>/bin/python` fails.
+  // Keep downloaded interpreters on the shared /work volume, next to the venvs.
+  process.env.UV_PYTHON_INSTALL_DIR ||= path.join(process.env.WORK_DIR ?? "/work", "uv-python");
 
   for (const dir of findPipRequirementsDirs(repoDir)) {
-    const venv = path.join(dir, ".snyk-venv");
-    log(`[deps] python -m venv + pip install -r requirements.txt in ${path.relative(repoDir, dir) || "."}`);
-    const mk = spawnSync("python3", ["-m", "venv", venv], { cwd: dir, encoding: "utf8", timeout: 60_000 });
-    if (mk.status !== 0) {
-      warnings.push(`pip[${path.relative(repoDir, dir) || "."}]: venv creation failed`);
-      continue;
+    const rel = path.relative(repoDir, dir) || ".";
+    const venv = venvPathFor(repoDir, dir);
+    const wanted = pickPythonVersion(detectPythonRequirement(dir));
+    mkdirSync(path.dirname(venv), { recursive: true });
+    log(`[deps] venv${wanted ? ` (python ${wanted})` : ""} + install -r requirements.txt in ${rel}`);
+
+    // Prefer uv: it can fetch the interpreter the project asks for (the sandbox
+    // only ships one system python) and installs much faster than pip.
+    let made = false;
+    if (hasUv) {
+      const mk = spawnSync("uv", ["venv", "--seed", ...(wanted ? ["--python", wanted] : []), venv], { cwd: dir, encoding: "utf8", timeout: 180_000 });
+      made = mk.status === 0;
+      if (!made && wanted) warnings.push(`pip[${rel}]: could not provision python ${wanted}; fell back to system python ${SYSTEM_PYTHON}`);
     }
+    if (!made) {
+      const mk = spawnSync("python3", ["-m", "venv", venv], { cwd: dir, encoding: "utf8", timeout: 60_000 });
+      if (mk.status !== 0) {
+        warnings.push(`pip[${rel}]: venv creation failed`);
+        continue;
+      }
+    }
+    ctx.pythonEnvs?.push({ dir: rel, venv });
+
     const pip = path.join(venv, "bin", "pip");
     const pipArgs = ["install", "--disable-pip-version-check", "--no-input"];
-    const res = spawnSync(pip, [...pipArgs, "-r", "requirements.txt"], { cwd: dir, encoding: "utf8", timeout: 180_000 });
+    let res = spawnSync(pip, [...pipArgs, "-r", "requirements.txt"], { cwd: dir, encoding: "utf8", timeout: 180_000 });
+    let usedPython = wanted;
+    // A pin that only exists for a newer Python (numpy 2.5.x needs 3.12+) fails on the
+    // sandbox's 3.11. Rebuild the venv on 3.12, then 3.13, until the whole file installs.
+    if (res.status !== 0 && hasUv && isPythonVersionError(res.stderr)) {
+      for (const version of newerPythonVersions(wanted)) {
+        log(`[deps] ${rel}: install failed on python ${usedPython ?? SYSTEM_PYTHON}; retrying on python ${version}`);
+        const mk = spawnSync("uv", ["venv", "--seed", "--clear", "--python", version, venv], { cwd: dir, encoding: "utf8", timeout: 180_000 });
+        if (mk.status !== 0) continue;
+        usedPython = version;
+        res = spawnSync(pip, [...pipArgs, "-r", "requirements.txt"], { cwd: dir, encoding: "utf8", timeout: 180_000 });
+        if (res.status === 0) break;
+      }
+    }
     if (res.status !== 0) {
-      const rel = path.relative(repoDir, dir) || ".";
-      // pip installs atomically: one package with no wheel for this (Linux/musl)
-      // sandbox leaves *everything* uninstalled. Retry requirement-by-requirement
+      // pip installs atomically: one package with no wheel for this sandbox
+      // leaves *everything* uninstalled. Retry requirement-by-requirement
       // so the rest still get installed for Snyk to resolve.
       const failed = [];
       for (const req of readRequirementLines(path.join(dir, "requirements.txt"))) {
         const one = spawnSync(pip, [...pipArgs, req], { cwd: dir, encoding: "utf8", timeout: 180_000 });
         if (one.status !== 0) failed.push(req);
       }
-      const detail = pipErrorSummary(res.stderr || res.error?.message);
+      const detail = pipErrorTail(res);
       warnings.push(
         failed.length
-          ? `pip[${rel}]: could not install ${failed.join(", ")} (${detail}); the rest were installed individually`
+          ? `pip[${rel}]: could not install ${failed.join(", ")} (${detail}); the rest were installed individually${usedPython !== wanted ? ` (on python ${usedPython})` : ""}`
           : `pip[${rel}]: ${detail}`,
       );
     }
@@ -166,7 +351,10 @@ export function installPythonDeps(repoDir, log) {
   for (const dir of findPoetryProjectDirs(repoDir)) {
     log(`[deps] poetry install in ${path.relative(repoDir, dir) || "."}`);
     const res = spawnSync("poetry", ["install", "--no-interaction"], { cwd: dir, encoding: "utf8", timeout: 180_000 });
-    if (res.status !== 0) {
+    if (res.error?.code === "ENOENT" && existsSync(path.join(dir, "poetry.lock"))) {
+      // No poetry binary: not a repo problem. Snyk SCA reads poetry.lock directly.
+      log(`[deps] poetry not available; scanning poetry.lock instead in ${path.relative(repoDir, dir) || "."}`);
+    } else if (res.status !== 0) {
       const msg = (res.stderr || res.error?.message || "poetry install failed").trim().split("\n").slice(-3).join(" ");
       warnings.push(`poetry[${path.relative(repoDir, dir) || "."}]: ${msg}`);
     }
@@ -215,6 +403,54 @@ export function runJsonAsync(cmd, args, cwd) {
     child.on("close", (status) => resolve(parseJsonResult(stdout, stderr, status)));
     child.stdin.end();
   });
+}
+
+// A "successful" snyk result that tested nothing: every project reports
+// dependencyCount 0 and no vulnerabilities (an empty or wrong environment).
+// Results that don't report dependencyCount are never treated as empty.
+export function isEmptyScaResult(raw) {
+  if (!raw) return false;
+  const projects = (Array.isArray(raw) ? raw : [raw]).filter((p) => p && typeof p === "object");
+  if (!projects.length) return false;
+  return projects.every(
+    (p) => p.dependencyCount === 0 && !(Array.isArray(p.vulnerabilities) && p.vulnerabilities.length)
+  );
+}
+
+// Keeps the diagnostic part of `snyk -d` output: drops lines that could carry
+// credentials, keeps lines that mention failures/python/pip, caps the size.
+export function summarizeSnykDebug(text, token = "", max = 3500) {
+  const lines = String(text ?? "").split(/\r?\n/).filter((l) => {
+    if (!l.trim()) return false;
+    if (token && l.includes(token)) return false;
+    if (/authorization|api[-_ ]?token|bearer|SNYK_TOKEN/i.test(l)) return false;
+    return /error|fail|python|pip|requirements|not found|missing|exception|traceback|venv|command/i.test(l);
+  });
+  const out = lines.join(" | ");
+  return out.length > max ? out.slice(-max) : out;
+}
+
+// Number of requirement lines in a requirements.txt (comments, blanks and
+// option lines such as -r / --index-url are not requirements).
+export function countRequirements(text) {
+  return String(text ?? "")
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter((l) => l && !l.startsWith("#") && !l.startsWith("-")).length;
+}
+
+// Whole snyk error, on one line, for logs (the first line alone often hides the cause).
+export function oneLineError(err, max = 1500) {
+  return String(err ?? "").replace(/\s*\n\s*/g, " | ").slice(0, max);
+}
+
+// One-line summary of a raw snyk result, for logs.
+export function describeScaResult(raw) {
+  if (!raw) return "no output";
+  const projects = (Array.isArray(raw) ? raw : [raw]).filter((p) => p && typeof p === "object");
+  const deps = projects.reduce((n, p) => n + (Number(p.dependencyCount) || 0), 0);
+  const vulns = projects.reduce((n, p) => n + (Array.isArray(p.vulnerabilities) ? p.vulnerabilities.length : 0), 0);
+  return `projects=${projects.length} dependencies=${deps} vulnerabilities=${vulns}`;
 }
 
 export function tallySca(raw) {
@@ -295,4 +531,86 @@ export function computeScore(scaCounts, sastCounts) {
   }
   const score = Math.max(0, 10 - deduction);
   return Math.round(score * 10) / 10;
+}
+
+
+// ---- Scan-stage helpers -----------------------------------------------------
+
+// Errors worth retrying: the scan service/network hiccuped, nothing about the repo.
+const TRANSIENT_RE = /TLS handshake timeout|unexpected EOF|\bEOF\b|ETIMEDOUT|ECONNRESET|ECONNREFUSED|EAI_AGAIN|socket hang up|timed? ?out|rate.?limit|\b429\b|\b50[0234]\b|bad gateway|service unavailable|temporarily unavailable|context deadline|connection reset|net\/http/i;
+export function isTransientError(msg) {
+  return TRANSIENT_RE.test(msg ?? "");
+}
+
+// Failures caused by the sandbox's own setup (so a fixed tool should retry them),
+// not by anything in the scanned repo. Not worth retrying within a run.
+const ENV_FAILURE_RE = /could not find 'python'|spawn python ENOENT|missing node_modules|something went wrong getting dependencies/i;
+export function isEnvFailure(msg) {
+  return ENV_FAILURE_RE.test(msg ?? "");
+}
+
+// "Nothing to scan" is a result (0 findings), not a failure.
+const NOT_APPLICABLE_RE = /no dependency manifests|could not detect supported target files|unable to find supported files|no supported (?:files|target files)/i;
+export function isNotApplicableError(msg) {
+  return NOT_APPLICABLE_RE.test(msg ?? "");
+}
+
+// Retries `fn` (resolving to { raw, error }) while it fails with a transient error.
+export async function withRetry(fn, { attempts = 3, baseMs = 3000, sleep = (ms) => new Promise((r) => setTimeout(r, ms)), jitter = Math.random } = {}) {
+  let last;
+  for (let i = 1; i <= attempts; i++) {
+    last = await fn(i);
+    if (!last.error || !isTransientError(last.error)) return { ...last, attempts: i };
+    if (i < attempts) await sleep(baseMs * 2 ** (i - 1) * (0.75 + jitter() * 0.5));
+  }
+  return { ...last, attempts };
+}
+
+// The `snyk test` invocations for one repo: one per pip project (run with that
+// project's venv python, which is where its packages were installed), plus one
+// --all-projects run for everything else. --skip-unresolved keeps one broken
+// project from failing the whole scan.
+export function buildScaPlan(pythonEnvs = []) {
+  const common = ["--skip-unresolved", "--json"];
+  const envs = pythonEnvs.filter((e) => e?.venv);
+  const exclude = envs.length ? "--exclude=.snyk-venv,requirements.txt" : "--exclude=.snyk-venv";
+  const runs = [{ label: "all-projects", cwd: ".", args: ["test", "--all-projects", exclude, ...common] }];
+  for (const e of envs) {
+    runs.push({
+      label: `pip:${e.dir}`,
+      cwd: e.dir,
+      args: ["test", "--file=requirements.txt", "--package-manager=pip", `--command=${path.join(e.venv, "bin", "python")}`, ...common],
+      // Used only when the venv-based run fails (e.g. the venv is incomplete
+      // because a pinned package could not be installed): the same file tested
+      // without the venv, so requirements.txt is not dropped from the result.
+      fallback: {
+        label: `pip-novenv:${e.dir}`,
+        cwd: e.dir,
+        args: ["test", "--file=requirements.txt", "--package-manager=pip", ...common],
+      },
+    });
+  }
+  return runs;
+}
+
+// Combines several `snyk test` results into one { raw, error, notApplicable }.
+// Successful runs win; "nothing to scan" is not an error; only when every run
+// really failed is the combined result an error.
+export function mergeScaResults(results) {
+  const ok = results.filter((r) => r.raw);
+  if (ok.length) {
+    const raw = ok.flatMap((r) => (Array.isArray(r.raw) ? r.raw : [r.raw]));
+    const partial = results.filter((r) => r.error && !isNotApplicableError(r.error)).map((r) => r.error);
+    return { raw, error: null, notApplicable: false, partialErrors: partial };
+  }
+  const errors = results.map((r) => r.error).filter(Boolean);
+  if (errors.length && errors.every(isNotApplicableError)) return { raw: null, error: null, notApplicable: true, partialErrors: [] };
+  const real = errors.filter((e) => !isNotApplicableError(e));
+  return { raw: null, error: [...new Set(real)].slice(0, 2).join(" | ") || "no scan output", notApplicable: false, partialErrors: [] };
+}
+
+// A score is only meaningful when both scans actually covered the repo. A scan
+// that failed contributes "no findings", which would otherwise read as 10/10.
+export function scoreOrNull(coverage, scaCounts, sastCounts) {
+  return coverage.sca && coverage.sast ? computeScore(scaCounts, sastCounts) : null;
 }

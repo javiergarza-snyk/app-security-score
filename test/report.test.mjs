@@ -84,7 +84,7 @@ test("summarizeCloneError: not-found/private repos get a clear message", () => {
   const stderr = "Cloning into '/work/repo'...\nfatal: repository 'https://github.com/x/y/' not found\n";
   assert.match(summarizeCloneError(stderr), /^Cannot access repository \(not found or private\): fatal: repository/);
   assert.match(summarizeCloneError("fatal: could not read Username for 'https://github.com': terminal prompts disabled"), /^Cannot access/);
-  assert.match(summarizeCloneError("fatal: unable to access: Could not resolve host"), /^Clone failed: /);
+  assert.match(summarizeCloneError("fatal: unable to access: Could not resolve host"), /^Clone failed \(network\/DNS problem/);
   assert.equal(summarizeCloneError(""), "Clone failed: clone failed");
 });
 

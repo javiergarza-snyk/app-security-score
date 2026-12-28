@@ -4,6 +4,7 @@
 // sha from `git ls-remote`).
 
 import { existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { isTransientError, isEnvFailure } from "./docker/lib.mjs";
 
 export function cacheKey(cloneUrl) {
   return cloneUrl.trim().replace(/\/+$/, "").replace(/\.git$/i, "").toLowerCase();
@@ -38,18 +39,29 @@ export function saveCache(file, cache) {
   renameSync(tmp, file); // atomic: an interrupted run can't leave a half-written cache
 }
 
-// What is NOT remembered: failures that are about *our* setup rather than the
-// repo, which would otherwise poison every repo in a list (a bad/expired
-// SNYK_TOKEN, or an internal/Docker-level exception). Everything else —
-// including scan failures, unanalysable repos, clone failures and timeouts — is
-// remembered for that commit and not retried until the repo changes.
+// What is NOT remembered: failures that are about *our* setup or a passing
+// network/service hiccup rather than the repo, which would otherwise be replayed
+// from the cache until the repo changes (a bad/expired SNYK_TOKEN, an internal
+// exception, a TLS handshake timeout, a sandbox that couldn't resolve
+// dependencies). Genuine repo outcomes -- scan results, unanalysable repos,
+// missing repos -- are remembered for that commit.
 export function isSetupFailure(message) {
   return /snyk auth|authenticat|unauthori[sz]ed|\b40[13]\b|^unexpected error:/i.test(message ?? "");
 }
 
 export function isCacheable(result) {
   if (!result) return false;
-  return ![result.error, result.sca?.error, result.sast?.error].some((e) => e && isSetupFailure(e));
+  const errors = [result.error, result.sca?.error, result.sast?.error, ...(result.sca?.partialErrors ?? [])];
+  return !errors.some((e) => e && (isSetupFailure(e) || isTransientError(e) || isEnvFailure(e)));
+}
+
+// Did this result have a problem a newer version of the tool might fix?
+// (a failure, an incomplete scan, or SAST "findings" in the sandbox's own venv).
+export function hasRetryableProblem(result) {
+  if (!result) return true;
+  if (result.error) return true;
+  if (result.coverage && (!result.coverage.sca || !result.coverage.sast)) return true;
+  return (result.sast?.issues ?? []).some((i) => /(^|\/)\.snyk-venv\//.test(i?.file ?? ""));
 }
 
 export function makeEntry(result, sha, version, now = Date.now()) {
@@ -59,10 +71,13 @@ export function makeEntry(result, sha, version, now = Date.now()) {
 // Returns the cached entry if the repo is still at the commit that was scanned.
 // Entries never expire on their own (use --force to rescan); set maxAgeDays only
 // if you want a time limit as well.
-export function lookup(cache, cloneUrl, sha, { now = Date.now(), maxAgeDays } = {}) {
+export function lookup(cache, cloneUrl, sha, { now = Date.now(), maxAgeDays, version } = {}) {
   if (!sha) return null;
   const entry = cache[cacheKey(cloneUrl)];
   if (!entry || entry.sha !== sha) return null;
+  // A failed/incomplete scan from an older tool version is retried by a newer one
+  // (the failure may have been a bug that has since been fixed). Good results stay.
+  if (version && entry.version && entry.version !== version && hasRetryableProblem(entry.result)) return null;
   if (maxAgeDays) {
     const age = now - Date.parse(entry.scannedAt);
     if (!(age >= 0) || age > maxAgeDays * 86_400_000) return null;

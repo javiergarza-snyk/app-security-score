@@ -3,6 +3,113 @@
 All notable changes to this project are documented in this file.
 Versioning follows `major.minor` (semver-style, patch omitted for this project's size).
 
+## [1.17.0] - Unreleased
+
+### Fixed
+- **A venv-based pip scan that tested nothing counted as clean.** CausalCrew and
+  Data_and_ai went from SCA H2/M3 and H38/M19 to 0/0/0 in 1.16.0 with no warning. A
+  result in which every project reports `dependencyCount: 0` and no vulnerabilities is now
+  treated like a failed run and falls back to testing `requirements.txt` without the venv.
+  The fallback result is kept unless it is empty too.
+- **An empty pip result is a failed scan, not a clean one.** In CausalCrew the venv run
+  failed ("Failed to test pip project") and the no-venv fallback returned `projects=1
+  dependencies=0`, which was reported as SCA 0/0/0. When a repo's `requirements.txt` lists
+  packages and nothing was tested, the SCA scan now counts as failed (score withheld, with a
+  note saying 0 of N requirements were tested).
+- **Venv python was a dangling symlink in the scan container.** When the install stage
+  fetched Python 3.12/3.13 with uv (CausalCrew, Data_and_ai), the interpreter was stored in
+  the install container's home and vanished before the scan stage, so
+  `snyk test --command=<venv>/bin/python` exited with status 2 ("Failed to test pip
+  project"). uv's interpreters now go to `/work/uv-python` on the shared volume.
+  (Inferred from the `snyk -d` output, which shows the legacy pip workflow exiting 2; the
+  next run confirms it.)
+### Added
+- When the venv-based pip test fails, it is re-run once with `snyk -d` and the diagnostic
+  lines are logged as `[snyk-debug]` (lines that look like credentials are dropped, and so
+  is any line containing the token). Needed because the JSON error is just "Failed to test pip project".
+- The full snyk error text is logged (it used to be cut to the first line, which hides the
+  cause of "Failed to test pip project").
+- Each SCA run logs `projects / dependencies / vulnerabilities`, so an empty result is
+  visible in the container output.
+
+## [1.16.0] - Unreleased
+
+### Fixed
+- **Regression from 1.15.0: pip projects lost their SCA results.** The `--all-projects`
+  run excludes `requirements.txt` when a venv run covers it, so when that venv run failed
+  (CausalCrew, Data_and_ai, aws-agentic-ai-hackathon: "Failed to test pip project") the
+  repo ended with no SCA data at all. A failed venv run now falls back to testing the
+  same `requirements.txt` without the venv (`--skip-unresolved`), which restores the
+  pre-1.15.0 coverage. The first run's error is still logged.
+
+## [1.15.0] - Unreleased
+
+Three more install-warning causes fixed (found by analysing the warnings left after 1.14.0).
+
+### Fixed
+- **Pinned packages that need a newer Python.** When `pip install -r requirements.txt`
+  fails with "No matching distribution found" / "from versions: none" (e.g.
+  `numpy==2.5.3` needs Python 3.12+, but the sandbox venv is 3.11), the venv is rebuilt
+  with `uv venv --clear --python 3.12`, then 3.13, and the whole file is retried. Other
+  pip errors (e.g. `ResolutionImpossible`) are not retried. If nothing works, the
+  warning says which Python it ended on.
+- **`workspace:` dependencies failed under npm** (`EUNSUPPORTEDPROTOCOL`). A project
+  that declares `workspace:` dependencies is now installed with pnpm, and a monorepo
+  (pnpm-workspace.yaml or a `workspaces` field) is installed once from its root; members
+  under a root that installed cleanly are not installed again on their own, where
+  their sibling dependencies couldn't resolve (`npm error enoent`). If the root install
+  fails, members are still tried individually.
+- **`poetry` was missing from the image** (`spawnSync poetry ENOENT`). The Dockerfile now
+  installs it (`uv tool install poetry`). Should it still be unavailable, a project
+  with a `poetry.lock` is no longer reported as an install warning, since Snyk reads
+  the lockfile.
+
+## [1.14.0] - Unreleased
+
+Fewer failed scans, and no more misleading scores. Based on an analysis of a
+123-repo run in which ~half the dependency scans and ~35 SAST results were
+failing or wrong.
+
+### Fixed
+- **No `python` in the sandbox.** Snyk's pip and poetry scans call `python`, and the
+  image only had `python3` ("Could not find 'python' on your PATH", "Something went
+  wrong getting dependencies"). The image now installs `python-is-python3`.
+- **SAST results polluted by the sandbox's own virtualenv.** The pip venv used to live
+  at `<repo>/.snyk-venv`, so `snyk code test` reported hundreds of "first-party"
+  findings from third-party packages (the recurring ~396 H / ~144 M / ~242 L
+  pattern). Venvs now live outside the checkout (`/work/venvs/<project>`);
+  `.snyk-venv` is also excluded from the SCA walk and the local-copy tar.
+- **`snyk test` couldn't see the installed packages.** Each `requirements.txt` project
+  is now scanned with `--file=requirements.txt --command=<its venv>/bin/python`;
+  everything else uses `--all-projects --skip-unresolved`, so one unresolvable
+  project no longer fails the whole SCA scan. Results are merged; skipped projects
+  are listed in the notes.
+- **Wrong Python version.** Venvs are created with `uv venv --seed --python <ver>`
+  using `.python-version`, `runtime.txt` or `requires-python` when the system
+  Python (3.11) doesn't fit; falls back to the system Python with a warning.
+- **A failed scan no longer scores 0 or 10.** When SCA or SAST did not complete the
+  score is withheld (`n/a` on screen, blank in the CSV); `provisionalScore` in the
+  JSON report keeps the would-be number for reference.
+- **"Nothing to scan" is not a failure.** No dependency manifests / no supported
+  source files now count as 0 findings with a "not applicable" note.
+
+### Changed
+- Transient Snyk errors (TLS handshake timeout, unexpected EOF, 429/5xx) are
+  retried up to 3 times with exponential backoff and jitter
+  (`SNYK_RETRY_BASE_MS`, default 3000, is for tests). Credentialed scans are capped at
+  4 at a time regardless of clone/install concurrency (`SCORE_SCAN_CONCURRENCY`).
+- The scan cache no longer remembers transient failures (timeouts, EOF, 429/5xx) or
+  sandbox-environment failures (missing python, missing node_modules, "Something
+  went wrong getting dependencies"). Failed, incomplete or venv-polluted entries
+  written by an older tool version are rescanned automatically; good results are
+  still reused. (Run once with `--force` to rescan everything.)
+- npm/yarn/pnpm installs fall back to a relaxed install (`--legacy-peer-deps`,
+  `--ignore-engines`, `--no-frozen-lockfile`, `--ignore-scripts`) when the strict
+  install fails, so Snyk has a `node_modules` to read.
+- Clone / availability failures say what went wrong: not found or private (GitHub
+  returns the same answer for deleted, renamed and private repos), network/DNS,
+  TLS/certificate, or rate-limit/server error.
+
 ## [1.13.0] - Unreleased
 
 ### Added

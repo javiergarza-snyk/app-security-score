@@ -15,6 +15,7 @@ RUN sed -i 's#https://#http://#g' /etc/apt/sources.list.d/* /etc/apt/sources.lis
       python3-dev \
       python3-pip \
       python3-venv \
+      python-is-python3 \
       build-essential \
       ca-certificates \
     && rm -rf /var/lib/apt/lists/*
@@ -31,7 +32,8 @@ ENV NODE_EXTRA_CA_CERTS=/etc/ssl/certs/ca-certificates.crt \
 
 RUN corepack enable \
     && npm install -g snyk@latest \
-    && pip install --break-system-packages --no-cache-dir uv
+    && pip install --break-system-packages --no-cache-dir uv \
+    && UV_TOOL_DIR=/opt/uv-tools UV_TOOL_BIN_DIR=/usr/local/bin uv tool install poetry
 
 WORKDIR /app
 COPY docker/lib.mjs docker/install.mjs docker/scan.mjs ./

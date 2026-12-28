@@ -39,7 +39,7 @@ import { fileURLToPath } from "node:url";
 import { SKIP_DIRS } from "./docker/lib.mjs";
 import {
   parseTargetsFile, resultNotes, displayCounts, toCsv, toBriefCsv, summarizeCloneError,
-  normalizeGithubUrl, shortName, summaryLine, resultStatus, pickConcurrency, isRepoMissingError,
+  normalizeGithubUrl, shortName, summaryLine, resultStatus, pickConcurrency, isRepoMissingError, classifyGitError,
 } from "./report.mjs";
 import { createLiveTable } from "./live.mjs";
 import { loadCache, saveCache, remember, lookup, isCacheable, makeEntry, cachedNote } from "./cache.mjs";
@@ -193,6 +193,29 @@ async function copyLocalIntoVolume(localPath, volume, log) {
   }
 }
 
+// Caps how many credentialed scans (snyk test + snyk code test) run at once, so a
+// big batch doesn't hammer the Snyk API with 8 repos x 2 scans and trigger TLS
+// timeouts / 429s. Installs and clones still use the full pool. SCORE_SCAN_CONCURRENCY
+// overrides the default of 4.
+export function createLimiter(limit) {
+  let active = 0;
+  const waiters = [];
+  const release = () => {
+    active--;
+    waiters.shift()?.();
+  };
+  return async (fn) => {
+    if (active >= limit) await new Promise((r) => waiters.push(r));
+    active++;
+    try {
+      return await fn();
+    } finally {
+      release();
+    }
+  };
+}
+const scanLimiter = createLimiter(Math.max(1, Number(process.env.SCORE_SCAN_CONCURRENCY) || 4));
+
 async function scoreRepo(target, token, log, { cloneUrl, notes } = {}) {
   const local = isLocalTarget(target);
   const label = local ? path.resolve(target) : target;
@@ -224,10 +247,12 @@ async function scoreRepo(target, token, log, { cloneUrl, notes } = {}) {
     }
 
     log("[stage 2/2] snyk test + snyk code test (credentialed)...");
-    const scan = await run(
-      "docker",
-      ["run", ...DOCKER_HARDENING, "-v", `${volume}:/work`, "-e", "SNYK_TOKEN", IMAGE, "node", "/app/scan.mjs", label],
-      { env: { SNYK_TOKEN: token }, timeoutMs: 8 * 60_000 }
+    const scan = await scanLimiter(() =>
+      run(
+        "docker",
+        ["run", ...DOCKER_HARDENING, "-v", `${volume}:/work`, "-e", "SNYK_TOKEN", IMAGE, "node", "/app/scan.mjs", label],
+        { env: { SNYK_TOKEN: token }, timeoutMs: 8 * 60_000 }
+      )
     );
     if (scan.stderr.trim()) log(scan.stderr.trim());
     const stdout = (scan.stdout ?? "").trim();
@@ -256,7 +281,7 @@ function printResult(result) {
   const deps = displayCounts(result.sca.counts);
   console.log(`  First-party Code:  H:${code.H} M:${code.M} L:${code.L}`);
   console.log(`  Dependencies:      H:${deps.H} M:${deps.M} L:${deps.L}`);
-  console.log(`  Score: ${result.score}/10`);
+  console.log(`  Score: ${result.score == null ? "n/a (a scan did not complete)" : `${result.score}/10`}`);
 
   const notes = resultNotes(result);
   if (notes.length) {
@@ -321,6 +346,7 @@ export function precheckRepo(cloneUrl, timeoutMs = 20_000) {
     timeoutMs,
   }).then((r) => ({
     exists: !(r.status !== 0 && !r.error && isRepoMissingError(r.stderr)),
+    reason: r.status !== 0 ? classifyGitError(r.stderr) : undefined,
     // `ls-remote ... HEAD` prints "<sha>\tHEAD"; the sha identifies the repo state.
     sha: r.status === 0 ? /^([0-9a-f]{40,64})\s+HEAD\s*$/m.exec(r.stdout)?.[1] : undefined,
   }));
@@ -441,16 +467,16 @@ async function main() {
   const settled = new Set();
   let unavailable = 0;
   await forEachWithConcurrency(toCheck, 16, async (p) => {
-    const { exists, sha } = await precheckRepo(p.cloneUrl);
+    const { exists, sha, reason } = await precheckRepo(p.cloneUrl);
     if (!exists) {
       settled.add(p.i);
       unavailable++;
-      finish(p.i, { repoUrl: p.t, error: "Cannot access repository (not found or private)", score: null });
+      finish(p.i, { repoUrl: p.t, error: `Cannot access repository (not found or private): ${reason?.message ?? "git reported no access"}`, score: null });
       return;
     }
     p.sha = sha;
     // Unchanged since an earlier scan: reuse that result, no sandbox needed.
-    const hit = force ? null : lookup(cache, p.cloneUrl, sha, { maxAgeDays });
+    const hit = force ? null : lookup(cache, p.cloneUrl, sha, { maxAgeDays, version: TOOL_VERSION });
     if (hit) {
       p.cached = true;
       settled.add(p.i);
