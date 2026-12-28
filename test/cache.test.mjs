@@ -16,11 +16,16 @@ test("cacheKey: case, .git and trailing slash don't create duplicate entries", (
 
 test("isCacheable: every outcome is remembered, failures included, except setup problems", () => {
   assert.equal(isCacheable(good), true);
-  assert.equal(isCacheable({ ...good, score: null, error: "Clone failed: fatal: early EOF" }), true);
-  assert.equal(isCacheable({ ...good, score: null, error: "stage2 produced no output (command timed out after 480000ms)" }), true);
+  assert.equal(isCacheable({ ...good, score: null, error: "Clone failed: fatal: remote end hung up unexpectedly" }), true);
+  assert.equal(isCacheable({ ...good, score: null, error: "Clone failed: fatal: early EOF" }), false, "a dropped connection is transient");
+  assert.equal(isCacheable({ ...good, score: null, error: "stage2 produced no output (command timed out after 480000ms)" }), false);
   assert.equal(isCacheable({ ...good, sca: { error: "Could not detect supported target files in /work/repo." } }), true);
   assert.equal(isCacheable({ ...good, sca: { error: "Failed to get dependencies for all 1 potential projects." } }), true);
-  assert.equal(isCacheable({ ...good, sca: { error: "connect ETIMEDOUT 1.2.3.4:443" } }), true);
+  // transient / sandbox-environment failures are NOT replayed from the cache (v1.14)
+  assert.equal(isCacheable({ ...good, sca: { error: "connect ETIMEDOUT 1.2.3.4:443" } }), false);
+  assert.equal(isCacheable({ ...good, sast: { error: "net/http: TLS handshake timeout" } }), false);
+  assert.equal(isCacheable({ ...good, sast: { error: "unexpected EOF" } }), false);
+  assert.equal(isCacheable({ ...good, sca: { error: "Failed to get dependencies for all 1 potential projects. Something went wrong getting dependencies" } }), false);
   // a bad token or an internal exception would poison every repo in the list
   assert.equal(isCacheable({ ...good, sast: { error: "Use `snyk auth` to authenticate." } }), false);
   assert.equal(isCacheable({ repoUrl: "x", score: null, error: "unexpected error: docker died" }), false);

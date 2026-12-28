@@ -46,8 +46,10 @@ if (isLocal) {
   }
 }
 
-const warnings = [...installNpmDeps(repoDir, log), ...installPythonDeps(repoDir, log)];
+const ctx = { pythonEnvs: [] };
+const warnings = [...installNpmDeps(repoDir, log), ...installPythonDeps(repoDir, log, ctx)];
 
-const status = { ok: true, stage: "install", warnings };
+// pythonEnvs tells stage 2 which venv holds each requirements.txt project's packages.
+const status = { ok: true, stage: "install", warnings, pythonEnvs: ctx.pythonEnvs };
 writeFileSync(path.join(WORK_DIR, "install-status.json"), JSON.stringify(status, null, 2));
 log(`[deps] done (${warnings.length} warning(s))`);

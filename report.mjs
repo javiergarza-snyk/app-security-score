@@ -46,8 +46,12 @@ export function formatCounts(counts) {
 export function resultNotes(result) {
   if (result.error) return [result.error];
   const notes = [...(result.notes ?? [])];
+  if (result.notApplicable?.sca) notes.push("No dependency manifests found: SCA not applicable (counted as 0 findings)");
+  if (result.notApplicable?.sast) notes.push("No supported source files found: SAST not applicable (counted as 0 findings)");
   if (!result.coverage?.sca) notes.push(`Dependency scan did not run (${result.sca?.error})`);
   if (!result.coverage?.sast) notes.push(`Code scan did not run (${result.sast?.error})`);
+  for (const e of result.sca?.partialErrors ?? []) notes.push(`some dependency projects were skipped (${e})`);
+  if (result.score == null && (!result.coverage?.sca || !result.coverage?.sast)) notes.push("score withheld: a scan did not complete");
   for (const w of result.installWarnings ?? []) notes.push(`install warning: ${w}`);
   return notes;
 }
@@ -90,9 +94,11 @@ export function summarizeCloneError(stderr) {
   const lines = (stderr ?? "").split("\n").map((l) => l.trim()).filter(Boolean);
   const fatal = lines.filter((l) => /^(fatal|error):/i.test(l));
   const msg = (fatal.length ? fatal : lines).slice(-1)[0] ?? "clone failed";
-  if (/not found|could not read Username|Authentication failed|terminal prompts disabled/i.test(msg)) {
-    return `Cannot access repository (not found or private): ${msg}`;
-  }
+  const { kind } = classifyGitError(msg);
+  if (kind === "inaccessible") return `Cannot access repository (not found or private): ${msg}`;
+  if (kind === "network") return `Clone failed (network/DNS problem, try again): ${msg}`;
+  if (kind === "tls") return `Clone failed (TLS/certificate problem; see docker/certs/README.md): ${msg}`;
+  if (kind === "server") return `Clone failed (GitHub rate limit or server error, try again later): ${msg}`;
   return `Clone failed: ${msg}`;
 }
 
@@ -126,7 +132,8 @@ export function resultStatus(result, { brief = false } = {}) {
   if (brief) return result.error ? "ERROR" : String(result.score);
   if (result.error) return `ERROR: ${oneLineNotes([result.error], 100)}`;
   const notes = oneLineNotes(resultNotes(result));
-  return `SAST ${formatCounts(result.sast?.counts)} | SCA ${formatCounts(result.sca?.counts)} | score ${result.score}/10${notes ? ` | ${notes}` : ""}`;
+  const score = result.score == null ? "n/a" : `${result.score}/10`;
+  return `SAST ${formatCounts(result.sast?.counts)} | SCA ${formatCounts(result.sca?.counts)} | score ${score}${notes ? ` | ${notes}` : ""}`;
 }
 
 // The quiet (--file) per-repo line: [n/N], name, then the result.
@@ -153,4 +160,20 @@ export function isRepoMissingError(stderr) {
   return /repository .* not found|could not read Username|terminal prompts disabled|Authentication failed|returned error: 40[134]/i.test(
     stderr ?? ""
   );
+}
+
+// Buckets a git error so a "cannot access" row says what actually went wrong.
+// GitHub answers identically for a deleted, renamed and a private repository, so
+// "inaccessible" cannot be narrowed further from the outside.
+export function classifyGitError(stderr) {
+  const t = stderr ?? "";
+  if (isRepoMissingError(t) || /not found|could not read Username|Authentication failed|terminal prompts disabled/i.test(t)) {
+    return { kind: "inaccessible", message: "repository not found or private (GitHub gives the same answer for deleted, renamed and private repos)" };
+  }
+  if (/SSL|TLS|certificate/i.test(t)) return { kind: "tls", message: "TLS/certificate error reaching GitHub" };
+  if (/Could not resolve host|name resolution|Network is unreachable|Connection refused|Failed to connect|timed out|early EOF|RPC failed/i.test(t)) {
+    return { kind: "network", message: "network/DNS problem reaching GitHub" };
+  }
+  if (/rate limit|\b429\b|returned error: 5\d\d/i.test(t)) return { kind: "server", message: "GitHub rate limit or server error" };
+  return { kind: "unknown", message: "unknown git error" };
 }
