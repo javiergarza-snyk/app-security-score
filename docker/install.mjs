@@ -7,7 +7,7 @@
 import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import path from "node:path";
-import { installNpmDeps, installPythonDeps } from "./lib.mjs";
+import { installNpmDeps, installPythonDeps, createDeadline } from "./lib.mjs";
 
 const WORK_DIR = process.env.WORK_DIR ?? "/work";
 const repoArg = process.argv[2];
@@ -37,17 +37,23 @@ if (isLocal) {
   }
 } else {
   log(`[git] cloning ${repoArg}`);
-  const clone = spawnSync("git", ["clone", "--depth", "1", repoArg, repoDir], { stdio: ["ignore", "pipe", "pipe"], encoding: "utf8" });
+  const cloneMs = Number(process.env.CLONE_TIMEOUT_MS) || 120_000;
+  const clone = spawnSync("git", ["clone", "--depth", "1", repoArg, repoDir], { stdio: ["ignore", "pipe", "pipe"], encoding: "utf8", timeout: cloneMs, killSignal: "SIGKILL" });
   if (clone.status !== 0) {
-    const status = { ok: false, stage: "clone", error: (clone.stderr || "clone failed").trim() };
+    const why = clone.error?.code === "ETIMEDOUT" ? `fatal: git clone timed out after ${Math.round(cloneMs / 1000)}s (repository too large or network too slow)` : "";
+    const status = { ok: false, stage: "clone", error: (why || clone.stderr || "clone failed").trim() };
     writeFileSync(path.join(WORK_DIR, "install-status.json"), JSON.stringify(status, null, 2));
     log(status.error);
     process.exit(1);
   }
 }
 
-const ctx = { pythonEnvs: [] };
-const warnings = [...installNpmDeps(repoDir, log), ...installPythonDeps(repoDir, log, ctx)];
+// One wall-clock budget for all dependency installs. When it runs out the rest are
+// skipped (with a warning) and the scan stage still runs on what is there, instead
+// of the whole repo being killed with no result.
+const deadline = createDeadline(Number(process.env.INSTALL_BUDGET_MS) || 150_000);
+const ctx = { pythonEnvs: [], deadline };
+const warnings = [...installNpmDeps(repoDir, log, deadline), ...installPythonDeps(repoDir, log, ctx)];
 
 // pythonEnvs tells stage 2 which venv holds each requirements.txt project's packages.
 const status = { ok: true, stage: "install", warnings, pythonEnvs: ctx.pythonEnvs };

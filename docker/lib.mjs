@@ -9,6 +9,29 @@ import path from "node:path";
 // it is skipped so a leftover one can never be scanned as first-party code.
 export const SKIP_DIRS = new Set(["node_modules", ".git", ".venv", "venv", "dist", "build", "vendor", ".snyk-venv"]);
 
+// A wall-clock budget shared by every step of one stage. Steps ask it how much
+// time is left instead of each using its own fixed timeout, so a repo with many
+// manifests/requirements files cannot add up to an unbounded stage.
+export function createDeadline(ms, now = Date.now) {
+  const end = now() + ms;
+  return {
+    remaining: () => Math.max(0, end - now()),
+    expired: () => now() >= end,
+    // A per-step timeout, shortened to whatever is left (never 0, which spawnSync reads as "no timeout").
+    cap: (stepMs) => Math.min(stepMs, Math.max(1, end - now())),
+  };
+}
+
+// spawnSync that respects a deadline: skipped outright once the budget is spent,
+// otherwise its timeout is capped to the time left. Killed with SIGKILL.
+export function spawnBudgeted(deadline, cmd, args, opts = {}) {
+  if (deadline?.expired()) {
+    return { status: null, stdout: "", stderr: "", error: new Error("install time budget exhausted"), skipped: true };
+  }
+  const timeout = deadline ? deadline.cap(opts.timeout ?? 180_000) : opts.timeout;
+  return spawnSync(cmd, args, { ...opts, timeout, killSignal: "SIGKILL" });
+}
+
 function walkFor(root, matcher, depth) {
   const found = [];
   const walk = (dir, remaining) => {
@@ -106,11 +129,16 @@ export function workspaceInfo(dir) {
 // A monorepo is installed once from its workspace root (which installs every
 // member); members under a root that installed cleanly are not installed again
 // on their own, where their sibling/workspace dependencies would not resolve.
-export function installNpmDeps(repoDir, log) {
+export function installNpmDeps(repoDir, log, deadline) {
   const dirs = findNpmManifestDirs(repoDir);
   const warnings = [];
   const installedRoots = [];
+  let skipped = 0;
   for (const dir of dirs) {
+    if (deadline?.expired()) {
+      skipped++;
+      continue;
+    }
     if (installedRoots.some((root) => dir !== root && dir.startsWith(root + path.sep))) continue;
     const ws = workspaceInfo(dir);
     const attempts = npmInstallAttempts({
@@ -124,7 +152,7 @@ export function installNpmDeps(repoDir, log) {
     let ok = false;
     for (const [i, [cmd, args]] of attempts.entries()) {
       log(`[deps] ${cmd} ${args.join(" ")} in ${rel}${i ? " (fallback)" : ""}`);
-      const res = spawnSync(cmd, args, { cwd: dir, encoding: "utf8", timeout: 180_000 });
+      const res = spawnBudgeted(deadline, cmd, args, { cwd: dir, encoding: "utf8", timeout: 180_000 });
       if (res.status === 0) {
         ok = true;
         break;
@@ -134,6 +162,7 @@ export function installNpmDeps(repoDir, log) {
     if (ok && ws.isWorkspaceRoot) installedRoots.push(dir);
     if (!ok) warnings.push(`npm[${rel}]: ${lastMsg}`);
   }
+  if (skipped) warnings.push(`npm: install time budget exhausted; ${skipped} project(s) not installed (scanned from their manifests/lockfiles only)`);
   return warnings;
 }
 
@@ -260,6 +289,8 @@ function pipErrorTail(res) {
 // project whose venv was created, so the scan stage can point snyk at it.
 export function installPythonDeps(repoDir, log, ctx = {}) {
   const warnings = [];
+  const deadline = ctx.deadline;
+  let skipped = 0;
   const hasUv = spawnSync("uv", ["--version"], { encoding: "utf8" }).status === 0;
   // A venv's python is a symlink to the interpreter uv downloaded. By default that lives
   // in the install container's home, which is gone when the scan container starts, so the
@@ -268,6 +299,10 @@ export function installPythonDeps(repoDir, log, ctx = {}) {
   process.env.UV_PYTHON_INSTALL_DIR ||= path.join(process.env.WORK_DIR ?? "/work", "uv-python");
 
   for (const dir of findPipRequirementsDirs(repoDir)) {
+    if (deadline?.expired()) {
+      skipped++;
+      continue;
+    }
     const rel = path.relative(repoDir, dir) || ".";
     const venv = venvPathFor(repoDir, dir);
     const wanted = pickPythonVersion(detectPythonRequirement(dir));
@@ -278,12 +313,12 @@ export function installPythonDeps(repoDir, log, ctx = {}) {
     // only ships one system python) and installs much faster than pip.
     let made = false;
     if (hasUv) {
-      const mk = spawnSync("uv", ["venv", "--seed", ...(wanted ? ["--python", wanted] : []), venv], { cwd: dir, encoding: "utf8", timeout: 180_000 });
+      const mk = spawnBudgeted(deadline, "uv", ["venv", "--seed", ...(wanted ? ["--python", wanted] : []), venv], { cwd: dir, encoding: "utf8", timeout: 180_000 });
       made = mk.status === 0;
       if (!made && wanted) warnings.push(`pip[${rel}]: could not provision python ${wanted}; fell back to system python ${SYSTEM_PYTHON}`);
     }
     if (!made) {
-      const mk = spawnSync("python3", ["-m", "venv", venv], { cwd: dir, encoding: "utf8", timeout: 60_000 });
+      const mk = spawnBudgeted(deadline, "python3", ["-m", "venv", venv], { cwd: dir, encoding: "utf8", timeout: 60_000 });
       if (mk.status !== 0) {
         warnings.push(`pip[${rel}]: venv creation failed`);
         continue;
@@ -293,17 +328,17 @@ export function installPythonDeps(repoDir, log, ctx = {}) {
 
     const pip = path.join(venv, "bin", "pip");
     const pipArgs = ["install", "--disable-pip-version-check", "--no-input"];
-    let res = spawnSync(pip, [...pipArgs, "-r", "requirements.txt"], { cwd: dir, encoding: "utf8", timeout: 180_000 });
+    let res = spawnBudgeted(deadline, pip, [...pipArgs, "-r", "requirements.txt"], { cwd: dir, encoding: "utf8", timeout: 180_000 });
     let usedPython = wanted;
     // A pin that only exists for a newer Python (numpy 2.5.x needs 3.12+) fails on the
     // sandbox's 3.11. Rebuild the venv on 3.12, then 3.13, until the whole file installs.
     if (res.status !== 0 && hasUv && isPythonVersionError(res.stderr)) {
       for (const version of newerPythonVersions(wanted)) {
         log(`[deps] ${rel}: install failed on python ${usedPython ?? SYSTEM_PYTHON}; retrying on python ${version}`);
-        const mk = spawnSync("uv", ["venv", "--seed", "--clear", "--python", version, venv], { cwd: dir, encoding: "utf8", timeout: 180_000 });
+        const mk = spawnBudgeted(deadline, "uv", ["venv", "--seed", "--clear", "--python", version, venv], { cwd: dir, encoding: "utf8", timeout: 180_000 });
         if (mk.status !== 0) continue;
         usedPython = version;
-        res = spawnSync(pip, [...pipArgs, "-r", "requirements.txt"], { cwd: dir, encoding: "utf8", timeout: 180_000 });
+        res = spawnBudgeted(deadline, pip, [...pipArgs, "-r", "requirements.txt"], { cwd: dir, encoding: "utf8", timeout: 180_000 });
         if (res.status === 0) break;
       }
     }
@@ -313,7 +348,8 @@ export function installPythonDeps(repoDir, log, ctx = {}) {
       // so the rest still get installed for Snyk to resolve.
       const failed = [];
       for (const req of readRequirementLines(path.join(dir, "requirements.txt"))) {
-        const one = spawnSync(pip, [...pipArgs, req], { cwd: dir, encoding: "utf8", timeout: 180_000 });
+        if (deadline?.expired()) break;
+        const one = spawnBudgeted(deadline, pip, [...pipArgs, req], { cwd: dir, encoding: "utf8", timeout: 180_000 });
         if (one.status !== 0) failed.push(req);
       }
       const detail = pipErrorTail(res);
@@ -326,13 +362,17 @@ export function installPythonDeps(repoDir, log, ctx = {}) {
   }
 
   for (const dir of findUvProjectDirs(repoDir)) {
+    if (deadline?.expired()) {
+      skipped++;
+      continue;
+    }
     log(`[deps] uv sync in ${path.relative(repoDir, dir) || "."}`);
-    let res = spawnSync("uv", ["sync"], { cwd: dir, encoding: "utf8", timeout: 180_000 });
+    let res = spawnBudgeted(deadline, "uv", ["sync"], { cwd: dir, encoding: "utf8", timeout: 180_000 });
     if (res.status !== 0) {
       // Lockfile drifted from pyproject.toml — regenerate it, then retry once.
       log(`[deps] uv sync failed, retrying after 'uv lock' in ${path.relative(repoDir, dir) || "."}`);
-      spawnSync("uv", ["lock"], { cwd: dir, encoding: "utf8", timeout: 180_000 });
-      res = spawnSync("uv", ["sync"], { cwd: dir, encoding: "utf8", timeout: 180_000 });
+      spawnBudgeted(deadline, "uv", ["lock"], { cwd: dir, encoding: "utf8", timeout: 180_000 });
+      res = spawnBudgeted(deadline, "uv", ["sync"], { cwd: dir, encoding: "utf8", timeout: 180_000 });
     }
     if (res.status !== 0) {
       const rel = path.relative(repoDir, dir) || ".";
@@ -349,8 +389,12 @@ export function installPythonDeps(repoDir, log, ctx = {}) {
   }
 
   for (const dir of findPoetryProjectDirs(repoDir)) {
+    if (deadline?.expired()) {
+      skipped++;
+      continue;
+    }
     log(`[deps] poetry install in ${path.relative(repoDir, dir) || "."}`);
-    const res = spawnSync("poetry", ["install", "--no-interaction"], { cwd: dir, encoding: "utf8", timeout: 180_000 });
+    const res = spawnBudgeted(deadline, "poetry", ["install", "--no-interaction"], { cwd: dir, encoding: "utf8", timeout: 180_000 });
     if (res.error?.code === "ENOENT" && existsSync(path.join(dir, "poetry.lock"))) {
       // No poetry binary: not a repo problem. Snyk SCA reads poetry.lock directly.
       log(`[deps] poetry not available; scanning poetry.lock instead in ${path.relative(repoDir, dir) || "."}`);
@@ -360,6 +404,7 @@ export function installPythonDeps(repoDir, log, ctx = {}) {
     }
   }
 
+  if (skipped) warnings.push(`python: install time budget exhausted; ${skipped} project(s) not installed (scanned from their manifests/lockfiles only)`);
   return warnings;
 }
 
@@ -392,15 +437,40 @@ export function runJson(cmd, args, cwd) {
 }
 
 // Same as runJson but non-blocking, so SCA and SAST can run at the same time.
-export function runJsonAsync(cmd, args, cwd) {
+export function runJsonAsync(cmd, args, cwd, { timeoutMs } = {}) {
+  const what = `${cmd} ${args[0] ?? ""}`.trim();
   return new Promise((resolve) => {
-    const child = spawn(cmd, args, { cwd });
+    if (timeoutMs !== undefined && timeoutMs <= 0) {
+      resolve({ error: `${what}: scan time budget exhausted before it started (timed out)`, raw: null, timedOut: true });
+      return;
+    }
+    // detached = own process group, so a timeout can kill snyk's children too.
+    const child = spawn(cmd, args, { cwd, detached: true });
     let stdout = "";
     let stderr = "";
+    let done = false;
+    let timer = null;
+    const finish = (value) => {
+      if (done) return;
+      done = true;
+      if (timer) clearTimeout(timer);
+      resolve(value);
+    };
+    if (timeoutMs) {
+      timer = setTimeout(() => {
+        try {
+          process.kill(-child.pid, "SIGKILL");
+        } catch {
+          try { child.kill("SIGKILL"); } catch { /* already gone */ }
+        }
+        // Resolve now rather than waiting for pipes a grandchild may still hold open.
+        finish({ error: `${what} timed out after ${Math.round(timeoutMs / 1000)}s`, raw: null, timedOut: true });
+      }, timeoutMs);
+    }
     child.stdout.on("data", (d) => (stdout += d));
     child.stderr.on("data", (d) => (stderr += d));
-    child.on("error", (err) => resolve({ error: err.message, raw: null }));
-    child.on("close", (status) => resolve(parseJsonResult(stdout, stderr, status)));
+    child.on("error", (err) => finish({ error: err.message, raw: null }));
+    child.on("close", (status) => finish(parseJsonResult(stdout, stderr, status)));
     child.stdin.end();
   });
 }
@@ -560,7 +630,8 @@ export async function withRetry(fn, { attempts = 3, baseMs = 3000, sleep = (ms) 
   let last;
   for (let i = 1; i <= attempts; i++) {
     last = await fn(i);
-    if (!last.error || !isTransientError(last.error)) return { ...last, attempts: i };
+    // A timeout used up its time budget; retrying would only spend more of it.
+    if (!last.error || last.timedOut || !isTransientError(last.error)) return { ...last, attempts: i };
     if (i < attempts) await sleep(baseMs * 2 ** (i - 1) * (0.75 + jitter() * 0.5));
   }
   return { ...last, attempts };
