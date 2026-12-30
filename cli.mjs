@@ -103,26 +103,17 @@ function ensureImage(rebuild) {
 // would serialize "concurrent" targets the moment any one of them shells out).
 // stdout/stderr are captured rather than inherited — the caller decides when
 // to surface them, so concurrent targets' output doesn't interleave.
-function run(cmd, args, { env, input, timeoutMs } = {}) {
+export function run(cmd, args, { env, input, timeoutMs, onTimeout } = {}) {
   return new Promise((resolve) => {
     const child = spawn(cmd, args, { env: { ...process.env, ...env } });
     let stdout = "";
     let stderr = "";
     let timedOut = false;
-    const timer = timeoutMs
-      ? setTimeout(() => {
-          timedOut = true;
-          child.kill("SIGTERM");
-        }, timeoutMs)
-      : null;
-
-    child.stdout.on("data", (d) => (stdout += d));
-    child.stderr.on("data", (d) => (stderr += d));
-    child.on("error", (error) => {
-      if (timer) clearTimeout(timer);
-      resolve({ status: null, stdout, stderr, error });
-    });
-    child.on("close", (status) => {
+    let settled = false;
+    let timer = null;
+    const settle = (status) => {
+      if (settled) return;
+      settled = true;
       if (timer) clearTimeout(timer);
       resolve({
         status,
@@ -130,7 +121,27 @@ function run(cmd, args, { env, input, timeoutMs } = {}) {
         stderr,
         error: timedOut ? new Error(`command timed out after ${timeoutMs}ms`) : undefined,
       });
+    };
+    timer = timeoutMs
+      ? setTimeout(async () => {
+          timedOut = true;
+          // SIGTERM to a `docker run` client is forwarded to the container's PID 1,
+          // which (no init, no handler) ignores it, so the run never ends. Kill the
+          // container itself, then the client; don't wait on the client forever.
+          try { await onTimeout?.(); } catch { /* best effort */ }
+          child.kill("SIGKILL");
+          setTimeout(() => settle(null), 5_000).unref?.();
+        }, timeoutMs)
+      : null;
+
+    child.stdout.on("data", (d) => (stdout += d));
+    child.stderr.on("data", (d) => (stderr += d));
+    child.on("error", (error) => {
+      if (timer) clearTimeout(timer);
+      settled = true;
+      resolve({ status: null, stdout, stderr, error });
     });
+    child.on("close", (status) => settle(status));
 
     if (input !== undefined) child.stdin.end(input);
     else child.stdin.end();
@@ -214,6 +225,16 @@ export function createLimiter(limit) {
     }
   };
 }
+// Wall-clock budgets per repo (seconds). Inside the containers they cap the install
+// steps and each snyk run, so a slow repo ends with a partial result and a note
+// rather than holding up the list. The host-side limits below are backstops that
+// kill the container if it overruns anyway.
+const INSTALL_BUDGET_MS = (Number(process.env.SCORE_INSTALL_BUDGET_SEC) || 150) * 1000;
+const SCAN_BUDGET_MS = (Number(process.env.SCORE_SCAN_BUDGET_SEC) || 360) * 1000;
+const CLONE_TIMEOUT_MS = 120_000;
+const INSTALL_BACKSTOP_MS = CLONE_TIMEOUT_MS + INSTALL_BUDGET_MS + 30_000;
+const SCAN_BACKSTOP_MS = SCAN_BUDGET_MS + 45_000;
+
 const scanLimiter = createLimiter(Math.max(1, Number(process.env.SCORE_SCAN_CONCURRENCY) || 4));
 
 async function scoreRepo(target, token, log, { cloneUrl, notes } = {}) {
@@ -221,6 +242,7 @@ async function scoreRepo(target, token, log, { cloneUrl, notes } = {}) {
   const label = local ? path.resolve(target) : target;
   const volume = `app-security-score-${randomUUID()}`;
   log(`=== ${label}${local ? " (local)" : ""} ===`);
+  const timings = {};
   await run("docker", ["volume", "create", volume]);
 
   try {
@@ -231,11 +253,19 @@ async function scoreRepo(target, token, log, { cloneUrl, notes } = {}) {
     }
 
     log(`[stage 1/2] ${local ? "install" : "clone + install"} (no credentials)...`);
+    const installName = `app-security-score-install-${randomUUID()}`;
+    const t1 = Date.now();
     const install = await run(
       "docker",
-      ["run", ...DOCKER_HARDENING, "-v", `${volume}:/work`, IMAGE, "node", "/app/install.mjs", local ? "--local" : (cloneUrl ?? label)],
-      { timeoutMs: 5 * 60_000 }
+      [
+        "run", "--name", installName, ...DOCKER_HARDENING, "-v", `${volume}:/work`,
+        "-e", `INSTALL_BUDGET_MS=${INSTALL_BUDGET_MS}`, "-e", `CLONE_TIMEOUT_MS=${CLONE_TIMEOUT_MS}`,
+        IMAGE, "node", "/app/install.mjs", local ? "--local" : (cloneUrl ?? label),
+      ],
+      { timeoutMs: INSTALL_BACKSTOP_MS, onTimeout: () => run("docker", ["rm", "-f", installName]) }
     );
+    timings.installMs = Date.now() - t1;
+    log(`[time] stage 1 took ${Math.round(timings.installMs / 1000)}s`);
     if (install.stderr.trim()) log(install.stderr.trim());
     if (install.status !== 0 && install.error) {
       return { repoUrl: label, error: `stage1 failed: ${install.error.message}`, score: null };
@@ -247,13 +277,22 @@ async function scoreRepo(target, token, log, { cloneUrl, notes } = {}) {
     }
 
     log("[stage 2/2] snyk test + snyk code test (credentialed)...");
-    const scan = await scanLimiter(() =>
-      run(
+    const scanName = `app-security-score-scan-${randomUUID()}`;
+    const scan = await scanLimiter(async () => {
+      const t2 = Date.now(); // starts when a scan slot is free, so queueing isn't counted
+      const out = await run(
         "docker",
-        ["run", ...DOCKER_HARDENING, "-v", `${volume}:/work`, "-e", "SNYK_TOKEN", IMAGE, "node", "/app/scan.mjs", label],
-        { env: { SNYK_TOKEN: token }, timeoutMs: 8 * 60_000 }
-      )
-    );
+        [
+          "run", "--name", scanName, ...DOCKER_HARDENING, "-v", `${volume}:/work`,
+          "-e", "SNYK_TOKEN", "-e", `SCAN_BUDGET_MS=${SCAN_BUDGET_MS}`,
+          IMAGE, "node", "/app/scan.mjs", label,
+        ],
+        { env: { SNYK_TOKEN: token }, timeoutMs: SCAN_BACKSTOP_MS, onTimeout: () => run("docker", ["rm", "-f", scanName]) }
+      );
+      timings.scanMs = Date.now() - t2;
+      return out;
+    });
+    log(`[time] stage 2 took ${Math.round((timings.scanMs ?? 0) / 1000)}s`);
     if (scan.stderr.trim()) log(scan.stderr.trim());
     const stdout = (scan.stdout ?? "").trim();
     if (!stdout) {
@@ -262,7 +301,8 @@ async function scoreRepo(target, token, log, { cloneUrl, notes } = {}) {
     }
     try {
       const parsed = JSON.parse(stdout);
-      return notes?.length ? { ...parsed, notes: [...notes, ...(parsed.notes ?? [])] } : parsed;
+      const withTimings = { ...parsed, timings };
+      return notes?.length ? { ...withTimings, notes: [...notes, ...(parsed.notes ?? [])] } : withTimings;
     } catch {
       return { repoUrl: label, error: "stage2 output was not valid JSON", score: null };
     }
@@ -412,10 +452,6 @@ async function main() {
   const maxAgeDays = Number(process.env.SCORE_CACHE_MAX_AGE_DAYS) || undefined;
   const byIndex = new Map();
 
-  // Batch lines are printed in input-file order, not finish order: a finished
-  // repo waits in `pending` until every repo before it has been printed.
-  const pending = new Map();
-  let nextToPrint = 0;
   // On a terminal, show every repo up front and update each row in place.
   // Piped output, or a list taller than the screen, keeps plain ordered lines.
   const live =
@@ -432,11 +468,10 @@ async function main() {
     if (live) {
       live.setDone(i, resultStatus(result, { brief }));
     } else if (batch) {
-      pending.set(i, summaryLine(result, { index: i + 1, total: targets.length, brief }));
-      while (pending.has(nextToPrint)) {
-        console.log(pending.get(nextToPrint));
-        pending.delete(nextToPrint++);
-      }
+      // Printed the moment a repo finishes (the [n/total] prefix says which one it
+      // is). Holding lines back to keep file order let one slow repo hide every
+      // result after it. The CSV is still in input order.
+      console.log(summaryLine(result, { index: i + 1, total: targets.length, brief }));
     } else {
       if (logLines.length) console.error(`\n${logLines.join("\n")}`);
       printResult(result);

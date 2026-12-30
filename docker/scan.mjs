@@ -7,7 +7,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { spawn } from "node:child_process";
 import path from "node:path";
 import {
-  runJsonAsync, tallySca, tallySast, computeScore, scoreOrNull, withRetry, buildScaPlan, mergeScaResults, isEmptyScaResult, describeScaResult, countRequirements, oneLineError, summarizeSnykDebug, isNotApplicableError,
+  runJsonAsync, createDeadline, tallySca, tallySast, computeScore, scoreOrNull, withRetry, buildScaPlan, mergeScaResults, isEmptyScaResult, describeScaResult, countRequirements, oneLineError, summarizeSnykDebug, isNotApplicableError,
 } from "./lib.mjs";
 
 const WORK_DIR = process.env.WORK_DIR ?? "/work";
@@ -37,20 +37,24 @@ if (existsSync(statusPath)) {
 // failures (TLS timeouts, EOF, 5xx/429) are retried with backoff.
 log("[snyk] running `snyk test` (SCA) and `snyk code test` (SAST) in parallel...");
 const scaPlan = buildScaPlan(installStatus.pythonEnvs);
+// One wall-clock budget for the whole scan stage. A snyk run that outlives it is
+// killed and reported as timed out (not retried); the other scan's result is kept.
+const deadline = createDeadline(Number(process.env.SCAN_BUDGET_MS) || 360_000);
+const snyk = (args, cwd) => runJsonAsync("snyk", args, cwd, { timeoutMs: deadline.remaining() });
 const retry = { baseMs: Number(process.env.SNYK_RETRY_BASE_MS ?? 3000) };
 const [scaRuns, sast] = await Promise.all([
   Promise.all(
     scaPlan.map(async (r) => {
-      let res = await withRetry(() => runJsonAsync("snyk", r.args, path.join(repoDir, r.cwd)), retry);
+      let res = await withRetry(() => snyk(r.args, path.join(repoDir, r.cwd)), retry);
       if (res.error) log(`[snyk] ${r.label}: ${oneLineError(res.error)} (attempt ${res.attempts})`);
       else log(`[snyk] ${r.label}: ${describeScaResult(res.raw)}`);
       // The generic "Failed to test pip project" hides the cause; re-run once with -d
       // and log only the diagnostic lines (credential-looking lines are dropped).
-      if (res.error && r.fallback && !isNotApplicableError(res.error)) {
+      if (res.error && r.fallback && !res.timedOut && !deadline.expired() && !isNotApplicableError(res.error)) {
         const dbg = await new Promise((resolve) => {
           const child = spawn("snyk", [...r.args.filter((a) => a !== "--json"), "-d"], { cwd: path.join(repoDir, r.cwd) });
           let out = "";
-          const t = setTimeout(() => child.kill(), 120_000);
+          const t = setTimeout(() => child.kill("SIGKILL"), Math.min(120_000, deadline.remaining()));
           child.stdout.on("data", (d) => (out += d));
           child.stderr.on("data", (d) => (out += d));
           child.on("close", () => { clearTimeout(t); resolve(out); });
@@ -65,7 +69,7 @@ const [scaRuns, sast] = await Promise.all([
       if ((res.error && !isNotApplicableError(res.error) || emptyVenvRun) && r.fallback) {
         const fb = r.fallback;
         log(`[snyk] ${r.label} ${emptyVenvRun ? "tested nothing" : "failed"}; retrying without the venv (${fb.label})`);
-        const res2 = await withRetry(() => runJsonAsync("snyk", fb.args, path.join(repoDir, fb.cwd)), retry);
+        const res2 = await withRetry(() => snyk(fb.args, path.join(repoDir, fb.cwd)), retry);
         if (res2.error) log(`[snyk] ${fb.label}: ${oneLineError(res2.error)} (attempt ${res2.attempts})`);
         else log(`[snyk] ${fb.label}: ${describeScaResult(res2.raw)}`);
         // Keep the fallback only if it did better than an empty venv result.
@@ -84,7 +88,7 @@ const [scaRuns, sast] = await Promise.all([
       return res;
     })
   ),
-  withRetry(() => runJsonAsync("snyk", ["code", "test", "--json"], repoDir), retry),
+  withRetry(() => snyk(["code", "test", "--json"], repoDir), retry),
 ]);
 if (sast.error) log(`[snyk] code: ${sast.error.split("\n")[0].slice(0, 200)} (attempt ${sast.attempts})`);
 

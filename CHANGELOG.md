@@ -3,6 +3,40 @@
 All notable changes to this project are documented in this file.
 Versioning follows `major.minor` (semver-style, patch omitted for this project's size).
 
+## [1.18.0] - Unreleased
+
+One slow repo no longer holds up a `--file` list. Found when a run appeared to stop at
+`srujana-vandanapu/ReferralHub`: that repo was a cache hit; the next one in the file
+(`joshkumar50/hindsight-incident-agent`, ~100 MB of Python) was still installing/scanning,
+and its result, and every later repo's printed line, were held back behind it.
+
+### Fixed
+- **Results are printed as each repo finishes**, not in file order. Lines carry `[n/total]`
+  so they stay identifiable; the CSV is still in input order. Before, one slow repo
+  hid every line after it until it was done.
+- **A timed-out container was never actually stopped.** The host sent SIGTERM to the
+  `docker run` client, which forwards it to the container's PID 1; that has no handler
+  and ignores it, so the run could outlive its timeout indefinitely. The containers are
+  now named and removed with `docker rm -f` on timeout, and the client is SIGKILLed.
+- **Install time was the sum of many per-step 180 s timeouts** (every npm project, each
+  pip retry, then one 180 s attempt *per requirement*). Stage 1 now has a single wall-clock
+  budget (150 s, `SCORE_INSTALL_BUDGET_SEC`); when it runs out the remaining installs are
+  skipped with one warning and the scan still runs on the manifests/lockfiles, instead of
+  the repo being killed with no result. `git clone` is capped at 120 s.
+- **`snyk test` / `snyk code test` had no timeout of their own**, so a hung run ended with
+  the 8 min container kill and lost the finished scan's result too. Stage 2 has a 360 s
+  budget (`SCORE_SCAN_BUDGET_SEC`); a run that exceeds it is killed (with its child
+  processes), reported as timed out, and the other scan's result is kept (score withheld,
+  with a note). Timeouts are never retried (they matched the "transient" pattern and
+  would have been retried up to 3 times), and the `snyk -d` diagnostic re-run is skipped.
+  Timeouts are not cached, so the repo is retried on the next run.
+### Added
+- Each result records `timings: { installMs, scanMs }` (in `reports/<repo>.json`), and the
+  per-repo log shows `[time] stage 1/2 took Ns`, so slow repos are easy to find and the
+  budgets easy to tune.
+- `SCORE_INSTALL_BUDGET_SEC` and `SCORE_SCAN_BUDGET_SEC` environment overrides.
+- Needs `node cli.mjs --rebuild ...` once: the budgets live in the sandbox image's scripts.
+
 ## [1.17.0] - Unreleased
 
 ### Fixed
